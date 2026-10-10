@@ -5,17 +5,35 @@ export interface MidiOutputPort {
   name: string
 }
 
+interface OutputNote {
+  pitch: number
+  velocity: number
+  onset?: number
+  track?: number
+  mutedTracks?: ReadonlySet<number>
+}
+
+interface OutputEvent {
+  time: number
+  on: boolean
+  note: OutputNote
+}
+
 const clampMidiByte = (value: number) =>
   Math.min(127, Math.max(0, Math.round(value)))
+
+const readPerformanceTime = () => performance.now()
 
 export class ExternalMidiOutput {
   private access: MIDIAccess | null = null
 
   private output: MIDIOutput | null = null
 
-  private scheduledTimers = new Set<number>()
-
-  private generation = 0
+  private events: OutputEvent[] = []
+  private timer: number | null = null
+  private readClock = readPerformanceTime
+  private activeNotes = new Map<number, Set<OutputNote>>()
+  private keyboardNotes = new Map<number, OutputNote>()
 
   async listPorts(): Promise<MidiOutputPort[]> {
     if (!('requestMIDIAccess' in navigator)) {
@@ -56,61 +74,79 @@ export class ExternalMidiOutput {
     return this.output !== null
   }
 
-  scheduleNote(note: MidiNote, playbackTime: number, playbackRate: number) {
-    const output = this.output
+  usePlaybackClock(readClock: () => number) {
+    this.readClock = readClock
+  }
 
-    if (!output || note.end <= playbackTime) {
+  scheduleNote(
+    note: MidiNote,
+    playbackTime: number,
+    playbackRate: number,
+    timestamp: number,
+    practiceMutedTracks?: ReadonlySet<number>,
+  ) {
+    if (!this.output || note.end <= playbackTime) {
       return
     }
 
-    const startDelay =
-      (Math.max(note.start, playbackTime) - playbackTime) /
-      Math.max(playbackRate, 0.0001)
-    const duration =
-      (note.end - Math.max(note.start, playbackTime)) /
-      Math.max(playbackRate, 0.0001)
-    const pitch = clampMidiByte(note.pitch)
-    const velocity = Math.max(1, clampMidiByte(note.velocity * 127))
-    const generation = this.generation
+    const timeToMicros = (time: number) => Math.round(
+      timestamp * 1000 + (time - playbackTime) * 1_000_000 / playbackRate,
+    )
+    const start = timeToMicros(Math.max(note.start, playbackTime))
+    const end = Math.max(start + 1, timeToMicros(note.end))
+    const outputNote = {
+      pitch: clampMidiByte(note.pitch),
+      velocity: Math.max(1, clampMidiByte(note.velocity * 127)),
+      onset: start,
+      track: note.track,
+      mutedTracks: practiceMutedTracks,
+    }
 
-    this.schedule(output, generation, startDelay * 1000, () => {
-      output.send([0x90, pitch, velocity])
-    })
-    this.schedule(output, generation, (startDelay + duration) * 1000, () => {
-      output.send([0x80, pitch, 0])
-    })
+    const previousFirstTime = this.events[0]?.time
+    this.insertEvent({ time: start, on: true, note: outputNote })
+    this.insertEvent({ time: end, on: false, note: outputNote })
+    if (this.timer === null || this.events[0].time !== previousFirstTime) {
+      this.armTimer()
+    }
+  }
+
+  mutePracticeTrack(track: number) {
+    for (const notes of this.activeNotes.values()) {
+      for (const note of notes) {
+        if (note.mutedTracks && note.track === track) this.release(note)
+      }
+    }
   }
 
   noteOn(pitch: number, velocity: number) {
-    const output = this.output
+    const safePitch = clampMidiByte(pitch)
+    if (!this.output || this.keyboardNotes.has(safePitch)) return
 
-    if (!output) {
-      return
+    const note = {
+      pitch: safePitch,
+      velocity: Math.max(1, clampMidiByte(velocity * 127)),
     }
-
-    try {
-      output.send([0x90, clampMidiByte(pitch), Math.max(1, clampMidiByte(velocity * 127))])
-    } catch {
-    }
+    this.keyboardNotes.set(safePitch, note)
+    this.activate(note)
   }
 
   noteOff(pitch: number) {
-    const output = this.output
+    const safePitch = clampMidiByte(pitch)
+    const note = this.keyboardNotes.get(safePitch)
+    if (!note) return
 
-    if (!output) {
-      return
-    }
-
-    try {
-      output.send([0x80, clampMidiByte(pitch), 0])
-    } catch {
-    }
+    this.keyboardNotes.delete(safePitch)
+    this.release(note)
   }
 
   stopAll() {
-    this.generation += 1
-    this.scheduledTimers.forEach((timer) => window.clearTimeout(timer))
-    this.scheduledTimers.clear()
+    if (this.timer !== null) window.clearTimeout(this.timer)
+    this.timer = null
+    this.events.length = 0
+    this.readClock = readPerformanceTime
+    for (const pitch of this.activeNotes.keys()) this.send([0x80, pitch, 0])
+    this.activeNotes.clear()
+    this.keyboardNotes.clear()
 
     const output = this.output
 
@@ -127,25 +163,77 @@ export class ExternalMidiOutput {
     }
   }
 
-  private schedule(
-    output: MIDIOutput,
-    generation: number,
-    delay: number,
-    send: () => void,
-  ) {
+  private activate(note: OutputNote) {
+    const active = this.activeNotes.get(note.pitch)
+    if (active) {
+      if (note.onset === undefined || ![...active].some(
+        (playing) => playing.onset === note.onset,
+      )) {
+        this.send([0x80, note.pitch, 0, 0x90, note.pitch, note.velocity])
+      }
+      active.add(note)
+    } else if (this.send([0x90, note.pitch, note.velocity])) {
+      this.activeNotes.set(note.pitch, new Set([note]))
+    }
+  }
+
+  private release(note: OutputNote) {
+    const active = this.activeNotes.get(note.pitch)
+    if (!active?.delete(note) || active.size) return
+
+    this.activeNotes.delete(note.pitch)
+    this.send([0x80, note.pitch, 0])
+  }
+
+  private send(bytes: number[]) {
+    if (!this.output) return false
+    try {
+      this.output.send(bytes)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private insertEvent(event: OutputEvent) {
+    let low = 0
+    let high = this.events.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      const other = this.events[mid]
+      if (other.time < event.time ||
+          (other.time === event.time && (!other.on || event.on))) {
+        low = mid + 1
+      } else {
+        high = mid
+      }
+    }
+    this.events.splice(low, 0, event)
+  }
+
+  private armTimer() {
+    if (this.timer !== null) window.clearTimeout(this.timer)
+    const first = this.events[0]
+    if (!first) {
+      this.timer = null
+      return
+    }
+
     const timer = window.setTimeout(() => {
-      this.scheduledTimers.delete(timer)
-
-      if (this.generation !== generation || this.output !== output) {
-        return
+      if (this.timer !== timer) return
+      this.timer = null
+      const now = this.readClock() * 1000
+      let count = 0
+      while (count < this.events.length && this.events[count].time <= now) {
+        const { on, note } = this.events[count++]
+        if (!on) this.release(note)
+        else if (note.track === undefined || !note.mutedTracks?.has(note.track)) {
+          this.activate(note)
+        }
       }
-
-      try {
-        send()
-      } catch {
-      }
-    }, Math.max(0, delay))
-
-    this.scheduledTimers.add(timer)
+      this.events.splice(0, count)
+      this.armTimer()
+    }, Math.max(0, Math.ceil(first.time / 1000 - this.readClock())))
+    this.timer = timer
   }
 }

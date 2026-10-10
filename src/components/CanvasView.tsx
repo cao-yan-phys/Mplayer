@@ -14,6 +14,7 @@ import {
   renderClefRail,
 } from '../visual/clefRenderer'
 import { KeyboardIndex } from './KeyboardIndex'
+import { GwMassRing } from './GwMassRing'
 
 interface CanvasViewProps {
   midi: ParsedMidi | null
@@ -51,7 +52,7 @@ interface RailSize {
   height: number
 }
 
-type ClefPanelPage = 'notes' | 'links'
+type ClefPanelPage = 'notes' | 'waveform'
 
 const emptySize: CanvasSize = {
   width: 0,
@@ -513,6 +514,20 @@ export function CanvasView({
     <div className="visual-stage">
       <aside className="clef-rail" ref={railRef}>
         <canvas ref={clefCanvasRef} />
+        {midi?.gwWaveform && !goldInkMode && !liquidScoreMode ? (
+          <GwMassRing
+            waveform={midi.gwWaveform}
+            duration={midi.duration}
+            width={railSize.width}
+            height={railSize.height}
+            waveformHeight={clamp(size.height * 0.24, 96, 158)}
+            centerX={bassClefHitArea ? bassClefHitArea.left + bassClefHitArea.width / 2 : railSize.width / 2}
+            visibleTracks={visibleTracks}
+            currentTime={currentTime}
+            isAnimating={isAnimating}
+            getCurrentTime={getCurrentTime}
+          />
+        ) : null}
         {trebleClefHitArea ? (
           <button
             className="treble-clef-link"
@@ -558,7 +573,7 @@ export function CanvasView({
           className="clef-panel"
           role="dialog"
           aria-modal="true"
-          aria-label="Notes"
+          aria-label={clefPanelPage === 'notes' ? 'Notes' : 'Waveform player'}
         >
           <div className="clef-panel__header">
             <div className="clef-panel__tabs" role="tablist" aria-label="Panel">
@@ -572,13 +587,13 @@ export function CanvasView({
                 Notes
               </button>
               <button
-                className={clefPanelPage === 'links' ? 'is-active' : undefined}
+                className={clefPanelPage === 'waveform' ? 'is-active' : undefined}
                 type="button"
                 role="tab"
-                aria-selected={clefPanelPage === 'links'}
-                onClick={() => setClefPanelPage('links')}
+                aria-selected={clefPanelPage === 'waveform'}
+                onClick={() => setClefPanelPage('waveform')}
               >
-                Links
+                Waveform player
               </button>
             </div>
             <button
@@ -606,15 +621,24 @@ export function CanvasView({
                 <dd>Play / pause</dd>
               </div>
               <div>
-                <dt>MIDI instruments</dt>
+                <dt>Instruments</dt>
                 <dd>
-                  Virtual Piano or Dot Piano can be used through a virtual
-                  MIDI port, e.g., loopMIDI.
+                  MIDI instruments such as "Virtual Piano" can be used through a virtual
+                  MIDI port, e.g., loopMIDI. Keep this page in the foreground
+                  during playback.
                 </dd>
               </div>
             </dl>
           ) : (
-            <div className="clef-panel__links" />
+            <div className="clef-panel__gw">
+              <p>
+                The waveform player turns a complex time series{' '}
+                <span style={{ whiteSpace: 'nowrap' }}>h = h<sub>+</sub> − i h<sub>×</sub></span>{' '}
+                into two musical voices. Pitch follows the rate of phase change of the second
+                derivative of h. The × voice is a perfect fifth above the + voice. The magnitude
+                of each component's second derivative determines how strongly its notes are played.
+              </p>
+            </div>
           )}
         </section>
       ) : null}

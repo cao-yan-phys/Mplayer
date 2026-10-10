@@ -1,4 +1,5 @@
 import { Midi } from '@tonejs/midi'
+import { parseMidi as readMidiEvents } from 'midi-file'
 import type { MidiNote, ParsedMidi, TrackRole, TrackSummary } from './noteTypes'
 
 interface TrackDraft {
@@ -40,11 +41,57 @@ const getTrackName = (
   return `Track ${index + 1}`
 }
 
+const noteProgramKey = (channel: number, tick: number, pitch: number, program: number) =>
+  `${channel}:${tick}:${pitch}:${program}`
+
+const programsAtNoteOnsets = (buffer: ArrayBuffer) => {
+  const { header, tracks } = readMidiEvents(new Uint8Array(buffer))
+  const programs = new Map<string, number>()
+  if (header.format !== 1 || tracks.length < 2) return programs
+
+  const events: Array<
+    { tick: number; channel: number; change: number } |
+    { tick: number; channel: number; pitch: number; localProgram: number }
+  > = []
+  for (const track of tracks) {
+    const localPrograms = new Uint8Array(16)
+    let tick = 0
+    for (const event of track) {
+      tick += event.deltaTime
+      if (event.type === 'programChange') {
+        localPrograms[event.channel] = event.programNumber
+        events.push({ tick, channel: event.channel, change: event.programNumber })
+      } else if (event.type === 'noteOn') {
+        events.push({
+          tick,
+          channel: event.channel,
+          pitch: event.noteNumber,
+          localProgram: localPrograms[event.channel],
+        })
+      }
+    }
+  }
+
+  const channelPrograms = new Uint8Array(16)
+  for (const event of events.sort((a, b) => a.tick - b.tick)) {
+    if ('change' in event) {
+      channelPrograms[event.channel] = event.change
+    } else {
+      programs.set(
+        noteProgramKey(event.channel, event.tick, event.pitch, event.localProgram),
+        channelPrograms[event.channel],
+      )
+    }
+  }
+  return programs
+}
+
 export const parseMidi = async (
   fileName: string,
   buffer: ArrayBuffer,
 ): Promise<ParsedMidi> => {
   const midi = new Midi(buffer)
+  const notePrograms = programsAtNoteOnsets(buffer)
   const drafts: TrackDraft[] = []
   let minPitch = Number.POSITIVE_INFINITY
   let maxPitch = Number.NEGATIVE_INFINITY
@@ -75,6 +122,13 @@ export const parseMidi = async (
           track: trackIndex,
           trackName,
           end: note.time + note.duration,
+          generalMidi: {
+            channel: track.channel,
+            program: notePrograms.get(
+              noteProgramKey(track.channel, note.ticks, note.midi, track.instrument.number),
+            ) ?? track.instrument.number,
+            originalPitch: note.midi,
+          },
         }
       })
 

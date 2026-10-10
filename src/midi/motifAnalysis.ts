@@ -76,6 +76,7 @@ interface MotifCandidate {
 }
 
 const WINDOW_NOTE_COUNT = 6
+const SUBJECT_TAIL_LOOKAHEAD = 8
 const MAX_BUCKET_SIZE = 160
 const MAX_MOTIF_GROUPS = 1
 const MAX_OCCURRENCES_PER_GROUP = 48
@@ -3704,17 +3705,153 @@ export const findMotifGroups = (notes: MidiNote[]): MotifGroup[] => {
     duration: note.duration * timeScale,
     end: note.end * timeScale,
   }))
-  const groups = findMotifGroupsInternal(analysisNotes)
   const noteById = new Map(analysisNotes.map((note) => [note.id, note]))
 
-  return groups.map((group) => ({
+  const groups = findMotifGroupsInternal(analysisNotes).map((group) => ({
     ...group,
-    occurrences: classifyMotifOccurrences(group.occurrences, noteById).map(
-      (occurrence) => ({
-        ...occurrence,
-        start: occurrence.start / timeScale,
-        end: occurrence.end / timeScale,
-      }),
-    ),
+    occurrences: classifyMotifOccurrences(group.occurrences, noteById),
   }))
+  return refineSubjectEnds(groups, analysisNotes).map((group) => ({
+    ...group,
+    occurrences: group.occurrences.map((occurrence) => ({
+      ...occurrence,
+      start: occurrence.start / timeScale,
+      end: occurrence.end / timeScale,
+    })),
+  }))
+}
+
+const matchesSubjectStatement = (left: MidiNote[], right: MidiNote[]) => {
+  const pitchOffset = right[0].pitch - left[0].pitch
+  const pitchSum = right[0].pitch + left[0].pitch
+  if (!right.every((note, index) => note.pitch - left[index].pitch === pitchOffset) &&
+      !right.every((note, index) => note.pitch + left[index].pitch === pitchSum)) {
+    return false
+  }
+
+  const leftGaps = motifOnsetGaps(left)
+  const rightGaps = motifOnsetGaps(right)
+  const ratios = rightGaps.map((gap, index) => gap / leftGaps[index])
+  const timeScale = median(ratios)
+  const residuals = ratios.map((ratio) => Math.abs(Math.log(ratio / timeScale)))
+  return median(residuals) <= 0.02 && Math.max(...residuals) <= 0.05 &&
+    leftGaps.every((gap, index) => {
+      const leftDuration = left[index].end - left[index].start
+      const rightDuration = right[index].end - right[index].start
+      const leftRest = Math.max(0, 1 - leftDuration / gap)
+      const rightRest = Math.max(0, 1 - rightDuration / rightGaps[index])
+      return Math.abs(Math.log(rightDuration / (leftDuration * timeScale))) <= 0.06 &&
+        Math.abs(leftRest - rightRest) <= 0.06
+    })
+}
+
+const findSupportedSubjectEnds = (
+  occurrences: MotifOccurrence[],
+  voices: MidiNote[][],
+  trackStarts: ReadonlySet<string>,
+) => {
+  const openingTracks = new Set(occurrences.filter(({ noteIds }) =>
+    trackStarts.has(noteIds[0]),
+  ).map(({ track }) => track))
+  if (openingTracks.size < 2) return new Map<string, MidiNote[]>()
+
+  const locations = new Map<string, { notes: MidiNote[]; index: number }>()
+  for (const notes of voices) {
+    notes.forEach((note, index) => locations.set(note.id, { notes, index }))
+  }
+
+  const candidatesByLength = new Map<number, Array<{ id: string; notes: MidiNote[] }>>()
+  for (const occurrence of occurrences) {
+    const location = locations.get(occurrence.noteIds[0])
+    if (!location) continue
+    const { notes, index } = location
+    const prefixLength = occurrence.noteIds.length
+    if (!occurrence.noteIds.every((id, offset) => notes[index + offset]?.id === id)) continue
+
+    for (
+      let length = prefixLength;
+      length <= prefixLength + SUBJECT_TAIL_LOOKAHEAD && index + length <= notes.length;
+      length += 1
+    ) {
+      if (length < WINDOW_NOTE_COUNT) continue
+      const end = index + length - 1
+      const statement = notes.slice(index, end + 1)
+      if (statement.some((note, offset) => {
+        if (offset === 0) return false
+        const previous = statement[offset - 1]
+        const gap = note.start - previous.start
+        return gap <= ONSET_GROUP_TOLERANCE || previous.end - note.start > gap * 0.03 + 1e-7
+      })) break
+      const tail = notes.slice(end - 3, end + 1)
+      if (tail[3].pitch !== notes[index].pitch) continue
+      const steps = motifIntervals(tail)
+      if (!steps.every((step) => Math.sign(step) === Math.sign(steps[0]) &&
+          Math.abs(step) >= 1 && Math.abs(step) <= 2)) continue
+
+      const leadIn = tail[0].start - notes[end - 4].start
+      const gaps = motifOnsetGaps(tail)
+      if (gaps.some((gap) => gap * 2 > leadIn + 1e-7)) continue
+      const candidate = { id: occurrence.noteIds[0], notes: statement }
+      const bucket = candidatesByLength.get(length)
+      if (bucket) bucket.push(candidate)
+      else candidatesByLength.set(length, [candidate])
+      break
+    }
+  }
+
+  const supported = new Map<string, MidiNote[]>()
+  for (const candidates of candidatesByLength.values()) {
+    for (const candidate of candidates) {
+      const first = candidate.notes[0]
+      const last = candidate.notes[candidate.notes.length - 1]
+      const independentlyRepeated = candidates.some((other) => {
+        if (other.id === candidate.id) return false
+        const otherFirst = other.notes[0]
+        const otherLast = other.notes[other.notes.length - 1]
+        if (first.track === otherFirst.track && first.start <= otherLast.start &&
+            otherFirst.start <= last.start) return false
+        return matchesSubjectStatement(candidate.notes, other.notes)
+      })
+      if (independentlyRepeated) supported.set(candidate.id, candidate.notes)
+    }
+  }
+  return supported
+}
+
+const refineSubjectEnds = (groups: MotifGroup[], notes: MidiNote[]): MotifGroup[] => {
+  if (groups.length === 0) return groups
+  const voices: MidiNote[][] = []
+  const trackStarts = new Set<string>()
+  for (const { groups: onsets } of buildTrackOnsetGroups(notes)) {
+    if (onsets[0]?.length === 1) trackStarts.add(onsets[0][0].id)
+    let start = 0
+    for (let end = 0; end <= onsets.length; end += 1) {
+      if (onsets[end]?.length === 1) continue
+      if (end - start >= WINDOW_NOTE_COUNT) {
+        voices.push(onsets.slice(start, end).map(([note]) => note))
+      }
+      start = end + 1
+    }
+  }
+  if (voices.length < 2) return groups
+
+  return groups.map((group) => {
+    const ends = findSupportedSubjectEnds(group.occurrences, voices, trackStarts)
+    if (ends.size === 0) return group
+    const occurrences = group.occurrences.map((occurrence) => {
+      const statement = ends.get(occurrence.noteIds[0])
+      if (!statement || statement.length <= occurrence.noteIds.length ||
+          !occurrence.noteIds.every((id, index) => statement[index].id === id)) return occurrence
+      return {
+        ...occurrence,
+        noteIds: statement.map((note) => note.id),
+        end: statement[statement.length - 1].end,
+      }
+    })
+    return {
+      ...group,
+      noteCount: Math.max(group.noteCount, ...occurrences.map(({ noteIds }) => noteIds.length)),
+      occurrences,
+    }
+  })
 }

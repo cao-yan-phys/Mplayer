@@ -32,9 +32,11 @@ export class TrackPianoBank {
   private schedulerTimer: number | null = null
 
   private readonly destination: Filter
+  private readonly mutedTracks: ReadonlySet<number>
 
-  constructor(destination: Filter) {
+  constructor(destination: Filter, mutedTracks: ReadonlySet<number>) {
     this.destination = destination
+    this.mutedTracks = mutedTracks
   }
 
   async prepare(
@@ -87,6 +89,7 @@ export class TrackPianoBank {
 
     pianos.forEach(([track, piano]) => {
       piano.connect(output)
+      if (this.mutedTracks.has(track)) piano.output.gain.value = 0
       this.pianos.set(track, piano)
     })
 
@@ -109,6 +112,11 @@ export class TrackPianoBank {
         this.loadPromise = null
       }
     }
+  }
+
+  updateTrackMute(track: number) {
+    const piano = this.pianos.get(track)
+    piano?.output.gain.setValueAtTime(this.mutedTracks.has(track) ? 0 : 1, piano.immediate())
   }
 
   schedule(

@@ -133,23 +133,36 @@ const splitTrackIntoLines = (track: number, notes: MidiNote[]) => {
     }))
 }
 
-const splitAtLongRests = (line: MelodicLine) => {
+const splitAtDiscontinuities = (line: MelodicLine, trackNotes: MidiNote[]) => {
   const onsetGaps = line.notes
     .slice(1)
     .map((note, index) => note.start - (line.notes[index]?.start ?? note.start))
     .filter((gap) => gap > 0)
-  const maximumGap = Math.max(1.2, median(onsetGaps) * 4.5)
+  const maximumSilence = Math.max(1.2, median(onsetGaps) * 4.5)
   const segments: MidiNote[][] = []
   let segment: MidiNote[] = []
+  let trackIndex = 0
 
   line.notes.forEach((note, index) => {
     const previous = line.notes[index - 1]
 
-    if (previous && note.start - previous.start > maximumGap) {
-      if (segment.length >= MIN_SYMMETRY_NOTES) {
-        segments.push(segment)
+    if (previous) {
+      while (
+        trackIndex < trackNotes.length &&
+        trackNotes[trackIndex].start <= previous.start + ONSET_GROUP_TOLERANCE
+      ) {
+        trackIndex += 1
       }
-      segment = []
+      const intervening = trackNotes[trackIndex]
+      if (
+        note.start - previous.end > maximumSilence ||
+        (intervening && intervening.start < note.start - ONSET_GROUP_TOLERANCE)
+      ) {
+        if (segment.length >= MIN_SYMMETRY_NOTES) {
+          segments.push(segment)
+        }
+        segment = []
+      }
     }
 
     segment.push(note)
@@ -164,25 +177,6 @@ const splitAtLongRests = (line: MelodicLine) => {
     track: line.track,
     notes,
   }))
-}
-
-const buildMelodicLines = (notes: MidiNote[]) => {
-  const byTrack = new Map<number, MidiNote[]>()
-
-  notes.forEach((note) => {
-    const trackNotes = byTrack.get(note.track)
-
-    if (trackNotes) {
-      trackNotes.push(note)
-      return
-    }
-
-    byTrack.set(note.track, [note])
-  })
-
-  return [...byTrack.entries()].flatMap(([track, trackNotes]) =>
-    splitTrackIntoLines(track, trackNotes).flatMap(splitAtLongRests),
-  )
 }
 
 const hasPitchVariety = (notes: MidiNote[]) =>
@@ -248,7 +242,7 @@ const findAxisRanges = (notes: MidiNote[]) => {
 
     while (
       notes[left]?.pitch === notes[right]?.pitch &&
-      right - left + 1 <= MAX_SYMMETRY_NOTES
+      right - left + 3 <= MAX_SYMMETRY_NOTES
     ) {
       if (left === 0 || right === notes.length - 1) {
         break
@@ -304,7 +298,7 @@ const findCenterRanges = (notes: MidiNote[]) => {
 
     while (
       (notes[left]?.pitch ?? 0) + (notes[right]?.pitch ?? 0) === reflectionSum &&
-      right - left + 1 <= MAX_SYMMETRY_NOTES
+      right - left + 3 <= MAX_SYMMETRY_NOTES
     ) {
       if (left === 0 || right === notes.length - 1) {
         break
@@ -331,45 +325,18 @@ const findCenterRanges = (notes: MidiNote[]) => {
   )
 }
 
-const hasNoInterveningTrackEvents = (
-  occurrenceNotes: MidiNote[],
-  trackNotes: MidiNote[],
-) => {
-  const occurrenceIds = new Set(occurrenceNotes.map((note) => note.id))
-
-  return occurrenceNotes.slice(1).every((note, index) => {
-    const previous = occurrenceNotes[index]
-
-    if (!previous) {
-      return false
-    }
-
-    return !trackNotes.some(
-      (candidate) =>
-        !occurrenceIds.has(candidate.id) &&
-        candidate.start > previous.start + ONSET_GROUP_TOLERANCE &&
-        candidate.start < note.start - ONSET_GROUP_TOLERANCE,
-    )
-  })
-}
-
 const findOccurrencesForLine = (
   line: MelodicLine,
   kind: SymmetryKind,
-  trackNotes: MidiNote[],
 ) => {
   const ranges = kind === 'axis'
     ? findAxisRanges(line.notes)
     : findCenterRanges(line.notes)
 
-  return ranges.flatMap<SymmetryOccurrence>((range) => {
+  return ranges.map<SymmetryOccurrence>((range) => {
     const occurrenceNotes = line.notes.slice(range.startIndex, range.endIndex + 1)
 
-    if (!hasNoInterveningTrackEvents(occurrenceNotes, trackNotes)) {
-      return []
-    }
-
-    return [{
+    return {
       id: `${kind}:${line.id}:${range.startIndex}:${range.endIndex}`,
       kind,
       track: line.track,
@@ -377,7 +344,7 @@ const findOccurrencesForLine = (
       noteIds: occurrenceNotes.map((note) => note.id),
       start: occurrenceNotes[0]?.start ?? 0,
       end: occurrenceNotes.at(-1)?.end ?? 0,
-    }]
+    }
   })
 }
 
@@ -387,8 +354,49 @@ const orderOccurrences = (occurrences: SymmetryOccurrence[]) =>
       left.start - right.start || left.track - right.track || left.end - right.end,
   )
 
+const findSequentialAxisOccurrences = (track: number, notes: MidiNote[]) => {
+  const segments: MelodicLine[] = []
+  let segment: MidiNote[] = []
+  let occupiedUntil = Number.NEGATIVE_INFINITY
+  const flush = () => {
+    if (segment.length >= MIN_SYMMETRY_NOTES) {
+      segments.push({ id: `${track}:sequential:${segments.length}`, track, notes: segment })
+    }
+    segment = []
+  }
+
+  groupOnsets(notes).forEach((group) => {
+    const note = group[0]
+    if (!note) return
+    if (group.length !== 1 || note.start < occupiedUntil - LINE_OVERLAP_TOLERANCE) {
+      flush()
+    } else {
+      segment.push(note)
+    }
+    occupiedUntil = Math.max(occupiedUntil, ...group.map((entry) => entry.end))
+  })
+  flush()
+
+  return segments
+    .flatMap((line) => splitAtDiscontinuities(line, notes))
+    .flatMap((line) => findOccurrencesForLine(line, 'axis'))
+}
+
+const retainDistinctAxisOccurrences = (occurrences: SymmetryOccurrence[]) => {
+  const maximal: SymmetryOccurrence[] = []
+  const sorted = [...occurrences].sort((left, right) => right.noteIds.length - left.noteIds.length)
+  sorted.forEach((occurrence) => {
+    if (!maximal.some((existing) =>
+      existing.track === occurrence.track &&
+      occurrence.noteIds.every((id) => existing.noteIds.includes(id)),
+    )) {
+      maximal.push(occurrence)
+    }
+  })
+  return maximal
+}
+
 export const findSymmetryGroups = (notes: MidiNote[]): SymmetryGroups => {
-  const lines = buildMelodicLines(notes)
   const notesByTrack = new Map<number, MidiNote[]>()
 
   notes.forEach((note) => {
@@ -406,16 +414,21 @@ export const findSymmetryGroups = (notes: MidiNote[]): SymmetryGroups => {
     trackNotes.sort((left, right) => left.start - right.start || left.pitch - right.pitch),
   )
 
+  const lines = [...notesByTrack.entries()].flatMap(([track, trackNotes]) =>
+    splitTrackIntoLines(track, trackNotes).flatMap((line) => splitAtDiscontinuities(line, trackNotes)),
+  )
+
   return {
     axis: orderOccurrences(
-      lines.flatMap((line) =>
-        findOccurrencesForLine(line, 'axis', notesByTrack.get(line.track) ?? []),
-      ),
+      retainDistinctAxisOccurrences([
+        ...[...notesByTrack.entries()].flatMap(([track, trackNotes]) =>
+          findSequentialAxisOccurrences(track, trackNotes),
+        ),
+        ...lines.flatMap((line) => findOccurrencesForLine(line, 'axis')),
+      ]),
     ),
     center: orderOccurrences(
-      lines.flatMap((line) =>
-        findOccurrencesForLine(line, 'center', notesByTrack.get(line.track) ?? []),
-      ),
+      lines.flatMap((line) => findOccurrencesForLine(line, 'center')),
     ),
   }
 }

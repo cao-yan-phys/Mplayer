@@ -136,7 +136,6 @@ export const drawVisualizationFrame = ({
   keyboardRange,
   keyName = null,
   cutoffTime = null,
-  showEmptyState = false,
 }: DrawFrameOptions) => {
   ctx.clearRect(0, 0, width, height)
 
@@ -173,13 +172,6 @@ export const drawVisualizationFrame = ({
   drawPaperBackground(ctx, width, height, currentTime)
 
   if (!midi) {
-    if (showEmptyState) {
-      ctx.fillStyle = 'rgba(54, 50, 43, 0.42)'
-      ctx.font = '16px "Courier New", "Courier Prime", Courier, monospace'
-      ctx.textAlign = 'center'
-      ctx.fillText('Drop a MIDI file to begin', width / 2, height / 2)
-    }
-
     return
   }
 

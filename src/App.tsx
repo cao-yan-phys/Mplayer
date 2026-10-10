@@ -6,14 +6,18 @@ import {
   useRef,
   useState,
 } from 'react'
+import { ChevronDown } from 'lucide-react'
 import { CanvasView } from './components/CanvasView'
 import { Controls } from './components/Controls'
+import type { InstrumentChoice } from './components/InstrumentSelect'
 import { MidiDropzone } from './components/MidiDropzone'
 import { findMotifGroups } from './midi/motifAnalysis'
 import { analyzeLocalKey } from './midi/keyAnalysis'
 import { findContrapunctusSubjectTraces } from './midi/contrapunctusSubjects'
 import {
   DEFAULT_KEYBOARD_OCTAVE_LEVEL,
+  KEYBOARD_MAX_MIDI,
+  KEYBOARD_MIN_MIDI,
   clampKeyboardOctaveLevel,
   isEditableKeyboardTarget,
   keyboardBindingsForOctaveLevel,
@@ -75,7 +79,7 @@ type PracticeStatus =
 
 type DuetMode = PracticeVoice | 'demonstration'
 
-type PracticePieceId = 'aria' | 'prelude' | 'contrapunctus'
+type PracticePieceId = 'aria' | 'prelude' | 'contrapunctus' | 'canon'
 
 interface PracticePiece {
   id: PracticePieceId
@@ -84,7 +88,10 @@ interface PracticePiece {
   defaultOctaveLevels: Partial<Record<PracticeVoice, number>>
   automaticallySwitchOctaves: boolean
   usesIndependentAccompaniment: boolean
+  playAccompanimentLeadIn: boolean
   trackLayout: 'pair' | 'all'
+  voices?: readonly { id: PracticeVoice; label: string }[]
+  demonstrationVoice?: PracticeVoice
 }
 
 const practicePieces: Record<PracticePieceId, PracticePiece> = {
@@ -95,6 +102,7 @@ const practicePieces: Record<PracticePieceId, PracticePiece> = {
     defaultOctaveLevels: { upper: 5, lower: 3 },
     automaticallySwitchOctaves: false,
     usesIndependentAccompaniment: false,
+    playAccompanimentLeadIn: false,
     trackLayout: 'pair',
   },
   prelude: {
@@ -104,6 +112,7 @@ const practicePieces: Record<PracticePieceId, PracticePiece> = {
     defaultOctaveLevels: { upper: 4, lower: 3 },
     automaticallySwitchOctaves: true,
     usesIndependentAccompaniment: false,
+    playAccompanimentLeadIn: true,
     trackLayout: 'pair',
   },
   contrapunctus: {
@@ -113,7 +122,24 @@ const practicePieces: Record<PracticePieceId, PracticePiece> = {
     defaultOctaveLevels: { sound1: 5, sound2: 4, sound3: 3, sound4: 3 },
     automaticallySwitchOctaves: true,
     usesIndependentAccompaniment: true,
+    playAccompanimentLeadIn: true,
     trackLayout: 'all',
+  },
+  canon: {
+    id: 'canon',
+    label: 'Duet 4',
+    fileName: 'Pachelbel_Canon.mid',
+    defaultOctaveLevels: { sound1: 5, sound2: 5, sound3: 5 },
+    automaticallySwitchOctaves: true,
+    usesIndependentAccompaniment: true,
+    playAccompanimentLeadIn: true,
+    trackLayout: 'all',
+    voices: [
+      { id: 'sound1', label: 'Violin 1' },
+      { id: 'sound2', label: 'Violin 2' },
+      { id: 'sound3', label: 'Violin 3' },
+    ],
+    demonstrationVoice: 'sound1',
   },
 }
 
@@ -121,6 +147,8 @@ interface PracticeSession {
   runId: number
   piece: PracticePieceId
   voice: PracticeVoice
+  playerTrack: number
+  transposeSemitones: number
   events: PracticeEvent[]
   fixedOctaveLevel: number | null
   octaveLevels: number[]
@@ -130,9 +158,16 @@ interface PracticeSession {
   status: PracticeStatus
 }
 
+interface PendingPracticeInput {
+  runId: number
+  gateIndex: number
+  codes: Set<string>
+}
+
 interface PracticeSequenceData {
   lineStart: number
   timingProgress: number | null
+  timingNoteEnded: boolean
     items: Array<{
       isCompleted: boolean
       isPrevious: boolean
@@ -182,11 +217,6 @@ const trackForPracticeVoice = (
   return midi.tracks.find((track) => track.name === `Sound ${soundNumber}`)?.track
 }
 
-const practiceVoiceOptions = (piece: PracticePiece): PracticeVoice[] =>
-  piece.trackLayout === 'all'
-    ? ['sound1', 'sound2', 'sound3', 'sound4']
-    : ['upper', 'lower']
-
 const practiceVoiceLabel = (voice: PracticeVoice) => {
   if (voice === 'upper') {
     return 'Upper Voice'
@@ -199,10 +229,27 @@ const practiceVoiceLabel = (voice: PracticeVoice) => {
   return `Sound ${voice.at(-1)}`
 }
 
+const defaultPracticeVoices: Record<PracticePiece['trackLayout'], readonly PracticeVoice[]> = {
+  all: ['sound1', 'sound2', 'sound3', 'sound4'],
+  pair: ['upper', 'lower'],
+}
+
+const practiceVoiceOptions = (piece: PracticePiece) =>
+  piece.voices ?? defaultPracticeVoices[piece.trackLayout].map((id) => ({
+    id,
+    label: practiceVoiceLabel(id),
+  }))
+
+const demonstrationVoiceForPiece = (piece: PracticePiece): PracticeVoice =>
+  piece.demonstrationVoice ?? (piece.trackLayout === 'all' ? 'sound3' : 'upper')
+
 const defaultOctaveLevelForVoice = (
   piece: PracticePiece,
   voice: PracticeVoice,
 ) => piece.defaultOctaveLevels[voice] ?? DEFAULT_KEYBOARD_OCTAVE_LEVEL
+
+const practiceOctaveForGate = (session: PracticeSession, gateIndex: number, fallback: number) =>
+  session.fixedOctaveLevel ?? session.octaveLevels[gateIndex] ?? fallback
 
 function PracticeSequence({
   sequence,
@@ -247,7 +294,11 @@ function PracticeSequence({
         ))}
       </div>
       {sequence.timingProgress !== null ? (
-        <div className="practice-sequence__timing" aria-hidden="true">
+        <div
+          className="practice-sequence__timing"
+          data-note-ended={sequence.timingNoteEnded ? 'true' : undefined}
+          aria-hidden="true"
+        >
           <div
             className="practice-sequence__timing-fill practice-sequence__timing-fill--leading"
             style={{ width: `${sequence.timingProgress * 50}%` }}
@@ -270,6 +321,7 @@ function App() {
   const [isPreparing, setIsPreparing] = useState(false)
   const [visibleTracks, setVisibleTracks] = useState<Set<number>>(new Set())
   const [soundPreset, setSoundPreset] = useState<SoundPreset>('grandPiano')
+  const [generalMidiSelected, setGeneralMidiSelected] = useState(false)
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1)
   const [volume, setVolume] = useState(DEFAULT_VOLUME)
   const [transposeSemitones, setTransposeSemitones] = useState(0)
@@ -300,12 +352,16 @@ function App() {
   )
   const [activeGameMenu, setActiveGameMenu] =
     useState<PracticePieceId | null>(null)
+  const [duetMenuOpen, setDuetMenuOpen] = useState(false)
+  const duetMenuRef = useRef<HTMLDivElement>(null)
+  const duetButtonRef = useRef<HTMLButtonElement>(null)
   const [demonstrationPiece, setDemonstrationPiece] =
     useState<PracticePieceId | null>(null)
   const [completedContrapunctusDemo, setCompletedContrapunctusDemo] =
     useState(false)
   const [practiceSession, setPracticeSession] =
     useState<PracticeSession | null>(null)
+  const [practiceHiddenTracks, setPracticeHiddenTracks] = useState<Set<number>>(new Set())
   const [isDuetTwoLeadIn, setIsDuetTwoLeadIn] = useState(false)
   const [practiceSequencePosition, setPracticeSequencePosition] =
     useState<PracticeSequencePosition | null>(null)
@@ -319,7 +375,8 @@ function App() {
   const duetTwoLeadInFrameRef = useRef<number | null>(null)
   const duetTwoLeadInRef = useRef(false)
   const practiceRunIdRef = useRef(0)
-  const heldKeyboardPitchesRef = useRef(new Set<number>())
+  const practicePressedKeysRef = useRef(new Map<string, number>())
+  const pendingPracticeInputRef = useRef<PendingPracticeInput | null>(null)
   const practiceMatchedPitchesRef = useRef(new Set<number>())
   const demonstrationPieceRef = useRef<PracticePieceId | null>(null)
   const currentTimeRef = useRef(currentTime)
@@ -328,6 +385,16 @@ function App() {
   const lastPracticeUiUpdateRef = useRef(0)
 
   const isDemonstration = demonstrationPiece !== null
+  const practiceActive = practiceSession !== null
+  const generalMidiAvailable = sourceKind === 'midi' && !practiceActive &&
+    !isDemonstration && midiOutputId === null && midiOutputState !== 'loading'
+  const displayedTracks = useMemo(
+    () => practiceActive && practiceHiddenTracks.size > 0
+      ? new Set([...visibleTracks].filter((track) => !practiceHiddenTracks.has(track)))
+      : visibleTracks,
+    [practiceActive, practiceHiddenTracks, visibleTracks],
+  )
+  const keyboardListenerOctave = practiceActive ? null : keyboardOctaveLevel
   const goldInkModeActive =
     goldInkMode &&
     sourceKind === 'midi' &&
@@ -432,6 +499,10 @@ function App() {
     return {
       lineStart,
       timingProgress,
+      timingNoteEnded:
+        practiceSession.status === 'running' &&
+        currentEvent !== undefined &&
+        currentEvent.notes.every((note) => currentTime >= note.end),
       items: practiceSession.events
         .slice(lineStart, lineStart + PRACTICE_SEQUENCE_LENGTH)
         .map((event, index) => {
@@ -448,9 +519,8 @@ function App() {
                 PRACTICE_QUICK_INTERVAL_SECONDS,
             notes: event.notes.map((note) => {
               const bindings = keyboardBindingsForOctaveLevel(
-                practiceSession.fixedOctaveLevel ??
-                  practiceSession.octaveLevels[eventIndex] ??
-                  keyboardOctaveLevel,
+                practiceOctaveForGate(practiceSession, eventIndex, keyboardOctaveLevel),
+                practiceSession.transposeSemitones,
               )
               const binding = bindings.find((item) => item.pitch === note.pitch)
 
@@ -511,7 +581,7 @@ function App() {
         | (MidiTransport & { setTrackSoundOverrides?: unknown })
         | null
     )?.setTrackSoundOverrides === 'function' &&
-    transportRef.current?.revision === 15
+    transportRef.current?.revision === 17
 
   if (!transportHasTrackSoundOverrides) {
     const transport = new MidiTransport((endedAt) => {
@@ -526,6 +596,7 @@ function App() {
 
     transportRef.current?.stop()
     transport.setSoundPreset(soundPreset)
+    transport.setGeneralMidiPlayback(generalMidiSelected)
     transport.setPlaybackRate(playbackRate)
     transport.setVolume(volume)
 
@@ -561,7 +632,8 @@ function App() {
 
     practiceRef.current = null
     duetTwoLeadInRef.current = false
-    heldKeyboardPitchesRef.current.clear()
+    practicePressedKeysRef.current.clear()
+    pendingPracticeInputRef.current = null
     practiceMatchedPitchesRef.current.clear()
     if (
       activePiece &&
@@ -579,6 +651,15 @@ function App() {
     setPressedKeyboardCodes(new Set())
   }, [])
 
+  const leaveGeneralMidi = useCallback(() => {
+    const transport = transportRef.current
+    if (!transport?.isGeneralMidiPlayback()) return
+
+    transport.setGeneralMidiPlayback(false)
+    setGeneralMidiSelected(false)
+    setIsPlaying(false)
+  }, [])
+
   const loadParsedMidi = useCallback((
     parsed: ParsedMidi,
     kind: SourceKind,
@@ -586,6 +667,7 @@ function App() {
   ) => {
     playRequestIdRef.current += 1
     clearPracticeSession()
+    if (kind === 'csv') leaveGeneralMidi()
     const nextVisibleTracks = new Set(parsed.tracks.map((track) => track.track))
 
     transportRef.current?.setPieceGain(
@@ -618,7 +700,7 @@ function App() {
     setPressedKeyboardPitches(new Set())
     setPressedKeyboardCodes(new Set())
     setVisibleTracks(nextVisibleTracks)
-  }, [clearPracticeSession])
+  }, [clearPracticeSession, leaveGeneralMidi])
 
   useEffect(() => {
     if (!isPlaying) {
@@ -717,6 +799,12 @@ function App() {
   }, [visibleTracks])
 
   useEffect(() => {
+    if (practiceActive) {
+      transportRef.current?.setPracticeMutedTracks(practiceHiddenTracks)
+    }
+  }, [practiceActive, practiceHiddenTracks])
+
+  useEffect(() => {
     const transport = transportRef.current
     transport?.releaseKeyboardNotes()
     setPressedKeyboardPitches(new Set())
@@ -770,6 +858,7 @@ function App() {
     void transport
       .selectMidiOutput(id)
       .then((ports) => {
+        if (id !== null) leaveGeneralMidi()
         setMidiOutputPorts(ports)
         setMidiOutputId(id)
         setMidiOutputState(ports.length > 0 ? 'ready' : 'unavailable')
@@ -779,11 +868,12 @@ function App() {
         setMidiOutputId(null)
         setMidiOutputState('unavailable')
       })
-  }, [])
+  }, [leaveGeneralMidi])
 
   const applyKeyboardOctave = useCallback((
     octaveLevel: number,
     preload = true,
+    keepPracticeCodes?: ReadonlySet<string>,
   ) => {
     const nextOctaveLevel = clampKeyboardOctaveLevel(octaveLevel)
 
@@ -791,17 +881,64 @@ function App() {
       return
     }
 
-    transportRef.current?.releaseKeyboardNotes()
-    heldKeyboardPitchesRef.current.clear()
+    if (keepPracticeCodes?.size) {
+      const heldKeys = practicePressedKeysRef.current
+      const keptPitches = new Set(
+        [...heldKeys].filter(([code]) => keepPracticeCodes.has(code)).map(([, pitch]) => pitch),
+      )
+      for (const [code, pitch] of heldKeys) {
+        if (!keepPracticeCodes.has(code)) {
+          heldKeys.delete(code)
+          if (!keptPitches.has(pitch)) transportRef.current?.previewKeyUp(pitch)
+        }
+      }
+      setPressedKeyboardPitches(keptPitches)
+      setPressedKeyboardCodes(new Set(heldKeys.keys()))
+    } else {
+      transportRef.current?.releaseKeyboardNotes()
+      practicePressedKeysRef.current.clear()
+      setPressedKeyboardPitches(new Set())
+      setPressedKeyboardCodes(new Set())
+    }
     practiceMatchedPitchesRef.current.clear()
-    setPressedKeyboardPitches(new Set())
-    setPressedKeyboardCodes(new Set())
     keyboardOctaveLevelRef.current = nextOctaveLevel
     setKeyboardOctaveLevel(nextOctaveLevel)
     if (preload) {
-      void transportRef.current?.prepareKeyboardOctave(nextOctaveLevel)
+      void transportRef.current?.prepareKeyboardOctave(
+        nextOctaveLevel,
+        practiceRef.current?.transposeSemitones ?? 0,
+      )
     }
   }, [])
+
+  const preparePracticeInput = useCallback((session: PracticeSession, gateIndex: number) => {
+    pendingPracticeInputRef.current = session.events[gateIndex]
+      ? {
+          runId: session.runId,
+          gateIndex,
+          codes: new Set(),
+        }
+      : null
+  }, [])
+
+  const matchEarlyPracticeInput = useCallback((session: PracticeSession) => {
+    const pending = pendingPracticeInputRef.current
+    pendingPracticeInputRef.current = null
+    practiceMatchedPitchesRef.current.clear()
+    if (session.status !== 'waiting') return
+
+    const codes = pending?.runId === session.runId && pending.gateIndex === session.gateIndex
+      ? pending.codes
+      : undefined
+    const level = practiceOctaveForGate(session, session.gateIndex, keyboardOctaveLevelRef.current)
+    if (practicePieces[session.piece].automaticallySwitchOctaves) {
+      applyKeyboardOctave(level, true, codes)
+    }
+    for (const code of codes ?? []) {
+      const pitch = keyboardPitchForCode(code, level, session.transposeSemitones)
+      if (pitch !== undefined) practiceMatchedPitchesRef.current.add(pitch)
+    }
+  }, [applyKeyboardOctave])
 
   const advancePractice = useCallback(() => {
     const session = practiceRef.current
@@ -835,6 +972,7 @@ function App() {
     }
 
     practiceRef.current = runningSession
+    preparePracticeInput(runningSession, runningSession.gateIndex + 1)
     setPracticeSession(runningSession)
 
     void (async () => {
@@ -921,29 +1059,7 @@ function App() {
             }
 
         practiceRef.current = nextSession
-        practiceMatchedPitchesRef.current.clear()
-
-        if (
-          nextSession.status === 'waiting' &&
-          practicePieces[nextSession.piece].automaticallySwitchOctaves
-        ) {
-          applyKeyboardOctave(
-            nextSession.octaveLevels[nextSession.gateIndex] ??
-              keyboardOctaveLevelRef.current,
-          )
-        }
-
-        if (nextSession.status === 'waiting') {
-          const nextPracticeEvent =
-            nextSession.events[nextSession.gateIndex]
-
-          nextPracticeEvent?.notes.forEach((note) => {
-            if (heldKeyboardPitchesRef.current.has(note.pitch)) {
-              practiceMatchedPitchesRef.current.add(note.pitch)
-            }
-          })
-        }
-
+        matchEarlyPracticeInput(nextSession)
         setPracticeSession(nextSession)
 
         if (nextSession.status === 'waiting') {
@@ -953,7 +1069,7 @@ function App() {
 
       practiceFrameRef.current = window.requestAnimationFrame(advanceFrame)
     })()
-  }, [applyKeyboardOctave, clearPracticeSession, playbackRate])
+  }, [clearPracticeSession, matchEarlyPracticeInput, playbackRate, preparePracticeInput])
 
   const resumePracticeFromPause = useCallback(() => {
     const session = practiceRef.current
@@ -1014,6 +1130,7 @@ function App() {
           return
         }
 
+        preparePracticeInput(runningSession, runningSession.gateIndex)
         if (
           practicePieces[runningSession.piece].usesIndependentAccompaniment
         ) {
@@ -1088,29 +1205,7 @@ function App() {
               }
 
           practiceRef.current = nextSession
-          practiceMatchedPitchesRef.current.clear()
-
-          if (
-            nextSession.status === 'waiting' &&
-            practicePieces[nextSession.piece].automaticallySwitchOctaves
-          ) {
-            applyKeyboardOctave(
-              nextSession.octaveLevels[nextSession.gateIndex] ??
-                keyboardOctaveLevelRef.current,
-            )
-          }
-
-          if (nextSession.status === 'waiting') {
-            const nextPracticeEvent =
-              nextSession.events[nextSession.gateIndex]
-
-            nextPracticeEvent?.notes.forEach((note) => {
-              if (heldKeyboardPitchesRef.current.has(note.pitch)) {
-                practiceMatchedPitchesRef.current.add(note.pitch)
-              }
-            })
-          }
-
+          matchEarlyPracticeInput(nextSession)
           setPracticeSession(nextSession)
 
           if (nextSession.status === 'waiting') {
@@ -1134,7 +1229,7 @@ function App() {
         }
       }
     })()
-  }, [applyKeyboardOctave, advancePractice, clearPracticeSession, playbackRate])
+  }, [applyKeyboardOctave, advancePractice, clearPracticeSession, matchEarlyPracticeInput, playbackRate, preparePracticeInput])
 
   useEffect(() => {
     if (!demonstrationPiece || !sourceMidi) {
@@ -1148,8 +1243,7 @@ function App() {
       return
     }
 
-    const demonstrationVoice: PracticeVoice =
-      piece.trackLayout === 'all' ? 'sound3' : 'upper'
+    const demonstrationVoice = demonstrationVoiceForPiece(piece)
     const demonstrationTrack = trackForPracticeVoice(
       piece,
       sourceMidi,
@@ -1203,8 +1297,7 @@ function App() {
     }
 
     const piece = practicePieces[demonstrationPiece]
-    const demonstrationVoice: PracticeVoice =
-      piece.trackLayout === 'all' ? 'sound3' : 'upper'
+    const demonstrationVoice = demonstrationVoiceForPiece(piece)
     const demonstrationTrack = trackForPracticeVoice(
       piece,
       sourceMidi,
@@ -1239,7 +1332,7 @@ function App() {
 
     if (!midi || isPlaying || isPreparing) {
       transport?.releaseKeyboardNotes()
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
       practiceMatchedPitchesRef.current.clear()
       setPressedKeyboardPitches(new Set())
       setPressedKeyboardCodes(new Set())
@@ -1248,7 +1341,8 @@ function App() {
 
     const releaseAll = () => {
       transport?.releaseKeyboardNotes()
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
+      pendingPracticeInputRef.current?.codes.clear()
       practiceMatchedPitchesRef.current.clear()
       setPressedKeyboardPitches(new Set())
       setPressedKeyboardCodes(new Set())
@@ -1322,11 +1416,19 @@ function App() {
         return
       }
 
-      const pitch = keyboardPitchForCode(
-        event.code,
-        activeOctaveLevel,
-        transposeSemitones,
-      )
+      const activePractice = practiceRef.current
+      const pending = pendingPracticeInputRef.current
+      let playOctave = activeOctaveLevel
+      let isEarlyMatch = false
+      if (activePractice && pending?.runId === activePractice.runId) {
+        const targetOctave = practiceOctaveForGate(activePractice, pending.gateIndex, activeOctaveLevel)
+        const targetPitch = keyboardPitchForCode(event.code, targetOctave, transposeSemitones)
+        if (activePractice.events[pending.gateIndex]?.notes.some((note) => note.pitch === targetPitch)) {
+          playOctave = targetOctave
+          isEarlyMatch = true
+        }
+      }
+      const pitch = keyboardPitchForCode(event.code, playOctave, transposeSemitones)
 
       if (pitch === undefined) {
         return
@@ -1338,15 +1440,8 @@ function App() {
         return
       }
 
-      const activePractice = practiceRef.current
-
-      if (
-        activePractice && duetTwoLeadInRef.current
-      ) {
-        return
-      }
-
-      heldKeyboardPitchesRef.current.add(pitch)
+      if (isEarlyMatch) pending?.codes.add(event.code)
+      if (activePractice) practicePressedKeysRef.current.set(event.code, pitch)
 
       if (activePractice?.status === 'waiting') {
         const activeEvent = activePractice.events[activePractice.gateIndex]
@@ -1373,11 +1468,12 @@ function App() {
 
       void transport?.previewKeyDown(
         pitch,
-        activeOctaveLevel,
+        playOctave,
         isDuetThree
           ? {
               velocity: 0.93,
               useFullPiano: true,
+              transposeSemitones,
             }
           : { transposeSemitones },
       )
@@ -1385,21 +1481,21 @@ function App() {
     }
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      const pitch = keyboardPitchForCode(
-        event.code,
-        keyboardOctaveLevelRef.current,
-        transposeSemitones,
-      )
+      const pressedKeys = practicePressedKeysRef.current
+      const pitch = practiceRef.current
+        ? pressedKeys.get(event.code)
+        : keyboardPitchForCode(event.code, keyboardOctaveLevelRef.current, transposeSemitones)
 
       if (pitch === undefined) {
         return
       }
 
       event.preventDefault()
-      transport?.previewKeyUp(pitch)
-      heldKeyboardPitchesRef.current.delete(pitch)
+      pressedKeys.delete(event.code)
+      const pitchStillHeld = [...pressedKeys.values()].includes(pitch)
+      if (!pitchStillHeld) transport?.previewKeyUp(pitch)
       setPressedKeyboardPitches((current) => {
-        if (!current.has(pitch)) {
+        if (!current.has(pitch) || pitchStillHeld) {
           return current
         }
 
@@ -1435,14 +1531,14 @@ function App() {
       window.removeEventListener('blur', releaseAll)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       transport?.releaseKeyboardNotes()
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
       practiceMatchedPitchesRef.current.clear()
     }
   }, [
     advancePractice,
     isPlaying,
     isPreparing,
-    keyboardOctaveLevel,
+    keyboardListenerOctave,
     midi,
     transposeSemitones,
   ])
@@ -1634,8 +1730,6 @@ function App() {
         return
       }
 
-      setDemonstrationPiece(null)
-
       const playerTrack = trackForPracticeVoice(piece, parsed, voice, tracks)
 
       if (playerTrack === undefined) {
@@ -1650,25 +1744,46 @@ function App() {
               .map((track) => track.track)
               .filter((track) => track !== playerTrack)
           : [companionTrack]
-      const events = createPracticeEvents(
-        parsed.notes.filter((note) => note.track === playerTrack),
-      )
+      const playerNotes = parsed.notes.filter((note) => note.track === playerTrack)
+      const originalEvents = createPracticeEvents(playerNotes)
       const initialOctaveLevel = defaultOctaveLevelForVoice(piece, voice)
       const fixedOctaveLevel = piece.automaticallySwitchOctaves
         ? null
         : initialOctaveLevel
       const octaveLevels = piece.automaticallySwitchOctaves
-        ? choosePracticeOctaveLevels(events, initialOctaveLevel)
+        ? choosePracticeOctaveLevels(originalEvents, initialOctaveLevel)
         : []
 
-      if (events.length === 0) {
+      if (originalEvents.length === 0) {
         setError('No playable notes were found for this voice.')
         return
       }
 
+      if (
+        transposeSemitones !== 0 && playerNotes.some(({ pitch }) =>
+          pitch + transposeSemitones < KEYBOARD_MIN_MIDI ||
+          pitch + transposeSemitones > KEYBOARD_MAX_MIDI,
+        )
+      ) {
+        setError('This transposition puts notes outside the keyboard range.')
+        return
+      }
+
+      const practiceMidi = transposeMidi(parsed, transposeSemitones)
+      const events =
+        practiceMidi === parsed
+          ? originalEvents
+          : createPracticeEvents(practiceMidi.notes.filter((note) => note.track === playerTrack))
+
+      leaveGeneralMidi()
+      if (parsedOverride) {
+        loadParsedMidi(parsed, 'midi')
+      }
+      setDemonstrationPiece(null)
+
       const firstEvent = events[0]
-      const needsDuetTwoLeadIn =
-        (piece.id === 'prelude' || piece.id === 'contrapunctus') &&
+      const needsAccompanimentLeadIn =
+        piece.playAccompanimentLeadIn &&
         firstEvent !== undefined &&
         firstEvent.start > 0
       const runId = ++practiceRunIdRef.current
@@ -1678,10 +1793,12 @@ function App() {
         runId,
         piece: piece.id,
         voice,
+        playerTrack,
+        transposeSemitones,
         events,
         fixedOctaveLevel,
         octaveLevels,
-        companionNotes: parsed.notes.filter((note) =>
+        companionNotes: practiceMidi.notes.filter((note) =>
           companionTracks.includes(note.track),
         ),
         duration: parsed.duration,
@@ -1703,18 +1820,20 @@ function App() {
         piece.id === 'contrapunctus' ? CONTRAPUNCTUS_PLAYBACK_GAIN : 1,
       )
       transport.setTrackSoundOverrides(trackSoundOverridesForMidi(parsed))
-      transport.load(parsed.notes, parsed.duration, nextVisibleTracks)
+      transport.load(practiceMidi.notes, practiceMidi.duration, nextVisibleTracks)
       transport.setVisibleTracks(nextVisibleTracks)
       practiceRef.current = session
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
+      pendingPracticeInputRef.current = null
       practiceMatchedPitchesRef.current.clear()
+      setPracticeHiddenTracks(new Set())
       setPracticeSession(session)
       setActiveGameMenu(null)
       setError(null)
-      setTransposeSemitones(0)
+      setTransposeSemitones(transposeSemitones)
       setReversePlayback(false)
       setVisibleTracks(nextVisibleTracks)
-      setCurrentTime(needsDuetTwoLeadIn ? 0 : (firstEvent?.start ?? 0))
+      setCurrentTime(needsAccompanimentLeadIn ? 0 : (firstEvent?.start ?? 0))
       setIsPlaying(false)
       setIsPreparing(true)
       setIsOverview(false)
@@ -1733,15 +1852,16 @@ function App() {
               ]).then(() => undefined)
             : transport.preparePractice(),
           piece.automaticallySwitchOctaves
-            ? transport.prepareKeyboardOctaves(octaveLevels)
-            : transport.prepareKeyboardOctave(nextOctaveLevel),
+            ? transport.prepareKeyboardOctaves(octaveLevels, transposeSemitones)
+            : transport.prepareKeyboardOctave(nextOctaveLevel, transposeSemitones),
         ])
 
         if (practiceRef.current?.runId !== runId) {
           return
         }
 
-        if (needsDuetTwoLeadIn && firstEvent) {
+        if (needsAccompanimentLeadIn && firstEvent) {
+          preparePracticeInput(session, session.gateIndex)
           duetTwoLeadInRef.current = true
           setIsDuetTwoLeadIn(true)
           if (piece.usesIndependentAccompaniment) {
@@ -1806,7 +1926,11 @@ function App() {
               status: 'waiting',
             }
             practiceRef.current = readySession
+            matchEarlyPracticeInput(readySession)
             setPracticeSession(readySession)
+            window.setTimeout(() => {
+              if (practiceRef.current === readySession) advancePractice()
+            }, 0)
           }
 
           currentTimeRef.current = 0
@@ -1841,7 +1965,7 @@ function App() {
         }
       }
     },
-    [isPreparing, playbackRate, sourceKind, sourceMidi],
+    [advancePractice, isPreparing, leaveGeneralMidi, loadParsedMidi, matchEarlyPracticeInput, playbackRate, preparePracticeInput, sourceKind, sourceMidi, transposeSemitones],
   )
 
   const handlePlay = useCallback(async (
@@ -1867,6 +1991,7 @@ function App() {
     const startAt =
       forcedStartAt ??
       (isOverview || currentTime >= playableMidi.duration ? 0 : currentTime)
+    const generalMidi = transport.isGeneralMidiPlayback()
 
     const requestId = ++playRequestIdRef.current
     const nextVisibleTracks = new Set(
@@ -1890,14 +2015,15 @@ function App() {
     setCurrentTime(startAt)
 
     try {
-      await transport.play(startAt)
+      if (generalMidi) setError(null)
+      const started = await transport.play(startAt)
 
       if (requestId !== playRequestIdRef.current) {
-        transport.stop()
+        if (!generalMidi) transport.stop()
         return
       }
 
-      setIsPlaying(true)
+      if (started !== false) setIsPlaying(true)
     } catch (caughtError) {
       if (requestId === playRequestIdRef.current) {
         setError(
@@ -1913,6 +2039,33 @@ function App() {
     }
   }, [currentTime, isOverview, isPreparing, midi, resumePracticeFromPause])
 
+  const handleInstrumentChange = useCallback((choice: InstrumentChoice) => {
+    if (choice !== 'generalMidi' && !generalMidiSelected) {
+      setSoundPreset(choice)
+      return
+    }
+
+    const transport = transportRef.current
+    const useGeneralMidi = choice === 'generalMidi'
+    if (!transport || isPreparing || useGeneralMidi === generalMidiSelected ||
+        (useGeneralMidi && !generalMidiAvailable)) return
+
+    const resumeAt = isPlaying ? transport.getCurrentTime() : undefined
+    transport.setGeneralMidiPlayback(useGeneralMidi)
+    setGeneralMidiSelected(useGeneralMidi)
+    setError(null)
+    if (choice !== 'generalMidi') {
+      transport.setSoundPreset(choice)
+      setSoundPreset(choice)
+    }
+    if (resumeAt !== undefined) {
+      setIsPlaying(false)
+      void handlePlay(resumeAt)
+    } else {
+      transport.preloadCurrentSound()
+    }
+  }, [generalMidiAvailable, generalMidiSelected, handlePlay, isPlaying, isPreparing])
+
   const handleStartDemonstration = useCallback((
     pieceId: PracticePieceId,
     parsed?: ParsedMidi,
@@ -1922,8 +2075,7 @@ function App() {
     const tracks = demonstrationMidi
       ? practiceTracksForPiece(piece, demonstrationMidi)
       : null
-    const demonstrationVoice: PracticeVoice =
-      piece.trackLayout === 'all' ? 'sound3' : 'upper'
+    const demonstrationVoice = demonstrationVoiceForPiece(piece)
     const demonstrationTrack =
       tracks && demonstrationMidi
         ? trackForPracticeVoice(
@@ -1952,6 +2104,7 @@ function App() {
       ? (octaveLevels[0] ?? initialOctaveLevel)
       : initialOctaveLevel
 
+    leaveGeneralMidi()
     setActiveGameMenu(null)
     setCompletedContrapunctusDemo(false)
     setDemonstrationPiece(piece.id)
@@ -1966,7 +2119,7 @@ function App() {
     keyboardOctaveLevelRef.current = nextOctaveLevel
     setKeyboardOctaveLevel(nextOctaveLevel)
     void handlePlay(0, parsed)
-  }, [handlePlay, sourceMidi])
+  }, [handlePlay, leaveGeneralMidi, sourceMidi])
 
   const handleDuetChoice = useCallback(
     async (pieceId: PracticePieceId, mode: DuetMode) => {
@@ -2013,16 +2166,13 @@ function App() {
           return
         }
 
-        loadParsedMidi(parsed, 'midi', {
-          preloadKeyboard: mode !== 'demonstration',
-        })
-
         if (mode === 'demonstration') {
+          leaveGeneralMidi()
+          loadParsedMidi(parsed, 'midi', { preloadKeyboard: false })
           startedMode = true
           handleStartDemonstration(piece.id, parsed)
         } else {
-          startedMode = true
-          void handleStartGame(piece.id, mode, parsed)
+          await handleStartGame(piece.id, mode, parsed)
         }
       } catch (caughtError) {
         if (requestId === loadRequestIdRef.current) {
@@ -2042,6 +2192,7 @@ function App() {
       handleStartDemonstration,
       handleStartGame,
       isPreparing,
+      leaveGeneralMidi,
       loadParsedMidi,
       sourceKind,
       sourceMidi,
@@ -2076,7 +2227,8 @@ function App() {
 
       duetTwoLeadInRef.current = false
       setIsDuetTwoLeadIn(false)
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
+      pendingPracticeInputRef.current = null
       practiceMatchedPitchesRef.current.clear()
       setPressedKeyboardPitches(new Set())
       setPressedKeyboardCodes(new Set())
@@ -2187,7 +2339,8 @@ function App() {
 
       duetTwoLeadInRef.current = false
       setIsDuetTwoLeadIn(false)
-      heldKeyboardPitchesRef.current.clear()
+      practicePressedKeysRef.current.clear()
+      pendingPracticeInputRef.current = null
       practiceMatchedPitchesRef.current.clear()
       practiceRef.current = pausedSession
       setPracticeSession(pausedSession)
@@ -2299,12 +2452,19 @@ function App() {
     const resumePlayback = seekWasPlayingRef.current && !session
     seekWasPlayingRef.current = false
 
-    void transportRef.current?.finishSeek(time, resumePlayback).then(() => {
+    const transport = transportRef.current
+    if (resumePlayback && transport?.isGeneralMidiPlayback()) {
+      void transport.finishSeek(time, false)
+      void handlePlay(time)
+      return
+    }
+
+    void transport?.finishSeek(time, resumePlayback).then(() => {
       if (resumePlayback) {
         setIsPlaying(true)
       }
     })
-  }, [applyKeyboardOctave, clearPracticeSession, resumePracticeFromPause])
+  }, [applyKeyboardOctave, clearPracticeSession, handlePlay, resumePracticeFromPause])
 
   const handlePlaybackRateChange = useCallback((rate: PlaybackRate) => {
     if (
@@ -2349,15 +2509,15 @@ function App() {
 
   const handleTransposeChange = useCallback(
     (semitones: number) => {
+      if (practiceRef.current) {
+        return
+      }
+
       const nextTranspose = clampTranspose(semitones)
       setTransposeSemitones(nextTranspose)
       setKeyName(null)
 
       if (!sourceMidi) {
-        return
-      }
-
-      if (practiceRef.current) {
         return
       }
 
@@ -2380,7 +2540,12 @@ function App() {
 
       if (isPlaying) {
         setIsOverview(false)
-        void transport?.play(nextTime)
+        if (transport?.isGeneralMidiPlayback()) {
+          setIsPlaying(false)
+          void handlePlay(nextTime)
+        } else {
+          void transport?.play(nextTime)
+        }
       } else {
         setIsOverview(wasOverview)
       }
@@ -2389,6 +2554,7 @@ function App() {
     },
     [
       currentTime,
+      handlePlay,
       isOverview,
       isPlaying,
       reversePlayback,
@@ -2398,7 +2564,15 @@ function App() {
   )
 
   const handleToggleTrack = useCallback((track: number) => {
-    if (practiceRef.current) {
+    const session = practiceRef.current
+    if (session) {
+      if (track !== session.playerTrack) {
+        setPracticeHiddenTracks((previous) => {
+          const next = new Set(previous)
+          if (!next.delete(track)) next.add(track)
+          return next
+        })
+      }
       return
     }
 
@@ -2444,6 +2618,24 @@ function App() {
     })
   }, [currentTime, isPlaying, isPreparing, midi])
 
+  const closeDuetMenu = useCallback(() => {
+    setDuetMenuOpen(false)
+    setActiveGameMenu(null)
+  }, [])
+
+  useEffect(() => {
+    if (!duetMenuOpen) return
+
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !duetMenuRef.current?.contains(event.target)) {
+        closeDuetMenu()
+      }
+    }
+
+    document.addEventListener('pointerdown', closeOutside)
+    return () => document.removeEventListener('pointerdown', closeOutside)
+  }, [closeDuetMenu, duetMenuOpen])
+
   const getTransportTime = useCallback(() => {
     if (practiceRef.current || duetTwoLeadInRef.current) {
       return currentTimeRef.current
@@ -2470,59 +2662,78 @@ function App() {
       ref={appRef}
     >
       <header className="topbar">
-        <div className="game-controls">
-          {Object.values(practicePieces).map((piece) => (
-            <div className="game-control" key={piece.id}>
-              <button
-                className={
-                  practiceSession?.piece === piece.id ||
-                  demonstrationPiece === piece.id ||
-                  activeGameMenu === piece.id
-                    ? 'game-button is-active'
-                    : 'game-button'
+        <div
+          className="game-controls"
+          ref={duetMenuRef}
+          onKeyDown={(event) => {
+            if (duetMenuOpen && event.key === 'Escape') {
+              event.stopPropagation()
+              closeDuetMenu()
+              duetButtonRef.current?.focus()
+            }
+          }}
+          onBlur={(event) => {
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+              closeDuetMenu()
+            }
+          }}
+        >
+          <button
+            ref={duetButtonRef}
+            className={duetMenuOpen || practiceSession || demonstrationPiece ? 'game-button is-active' : 'game-button'}
+            type="button"
+            aria-expanded={duetMenuOpen}
+            onClick={() => duetMenuOpen ? closeDuetMenu() : setDuetMenuOpen(true)}
+          >
+            Duets <ChevronDown size={15} aria-hidden="true" />
+          </button>
+          {duetMenuOpen ? (
+            <div className="game-menu" role="group" aria-label="Duets">
+              {Object.values(practicePieces).map((piece) => {
+                const expanded = activeGameMenu === piece.id
+                const active = practiceSession?.piece === piece.id || demonstrationPiece === piece.id
+                const choose = (mode: DuetMode) => {
+                  closeDuetMenu()
+                  duetButtonRef.current?.focus()
+                  void handleDuetChoice(piece.id, mode)
                 }
-                type="button"
-                title={
-                  practiceSession?.piece === piece.id
-                    ? `End ${piece.label}`
-                    : `Play ${piece.fileName}`
-                }
-                aria-label={
-                  practiceSession?.piece === piece.id
-                    ? `End ${piece.label}`
-                    : `Play ${piece.fileName}`
-                }
-                onClick={() => handleGameButton(piece.id)}
-              >
-                {piece.label}
-              </button>
-              {activeGameMenu === piece.id ? (
-                <div className="game-menu" role="menu" aria-label={`${piece.label} voice`}>
-                  {practiceVoiceOptions(piece).map((voice) => (
+
+                return (
+                  <div className="game-menu__piece" key={piece.id}>
                     <button
-                      key={voice}
                       type="button"
-                      role="menuitem"
+                      className={active ? 'is-active' : undefined}
+                      aria-expanded={practiceSession ? undefined : expanded}
+                      disabled={practiceSession !== null && practiceSession.piece !== piece.id}
+                      title={practiceSession?.piece === piece.id ? `End ${piece.label}` : `Play ${piece.fileName}`}
                       onClick={() => {
-                        void handleDuetChoice(piece.id, voice)
+                        handleGameButton(piece.id)
+                        if (practiceSession) {
+                          closeDuetMenu()
+                          duetButtonRef.current?.focus()
+                        }
                       }}
                     >
-                      {practiceVoiceLabel(voice)}
+                      {practiceSession?.piece === piece.id ? `End ${piece.label}` : piece.label}
+                      {!practiceSession ? <ChevronDown size={13} aria-hidden="true" /> : null}
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      void handleDuetChoice(piece.id, 'demonstration')
-                    }}
-                  >
-                    Demonstration
-                  </button>
-                </div>
-              ) : null}
+                    {expanded ? (
+                      <div className="game-menu__voices" role="group" aria-label={`${piece.label} voice`}>
+                        {practiceVoiceOptions(piece).map(({ id, label }) => (
+                          <button key={id} type="button" onClick={() => choose(id)}>
+                            {label}
+                          </button>
+                        ))}
+                        <button type="button" onClick={() => choose('demonstration')}>
+                          Demonstration
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })}
             </div>
-          ))}
+          ) : null}
         </div>
         <div className="topbar__sources">
         <MidiDropzone
@@ -2568,7 +2779,7 @@ function App() {
             isAnimating={isPlaying || isPracticeAnimating}
             isOverview={isOverview}
             getCurrentTime={getTransportTime}
-            visibleTracks={visibleTracks}
+            visibleTracks={displayedTracks}
             motifGroups={motifGroups}
             motifTraceEnabled={motifTraceEnabled && sourceKind === 'midi'}
             subjectTraces={duetThreeSubjectTraces}
@@ -2604,7 +2815,8 @@ function App() {
       <div className="controls-anchor" ref={controlsAnchorRef}>
         <Controls
             disabled={!midi}
-            practiceActive={Boolean(practiceSession)}
+            practiceActive={practiceActive}
+            practicePlayerTrack={practiceSession?.playerTrack}
             practicePaused={practiceSession?.status === 'paused'}
             demonstrationActive={isDemonstration}
             practiceRateLocked={isPracticeAnimating}
@@ -2619,7 +2831,8 @@ function App() {
                 ? CONTRAPUNCTUS_SUBJECT_ENTRY_MARKERS
                 : []
             }
-            soundPreset={soundPreset}
+            soundPreset={generalMidiSelected ? 'generalMidi' : soundPreset}
+            generalMidiAvailable={generalMidiAvailable && !isPreparing}
             reversePlayback={reversePlayback}
             playbackRate={playbackRate}
             volume={volume}
@@ -2635,7 +2848,7 @@ function App() {
             showChromaticLines={showChromaticLines}
             showStaffLines={showStaffLines}
             tracks={midi?.tracks ?? []}
-            visibleTracks={visibleTracks}
+            visibleTracks={displayedTracks}
             onPlay={handlePlay}
             onPause={handlePause}
             onStop={handleStop}
@@ -2643,7 +2856,7 @@ function App() {
             onSeekStart={handleSeekStart}
             onSeekPreview={handleSeekPreview}
             onSeekCommit={handleSeekCommit}
-            onSoundPresetChange={setSoundPreset}
+            onSoundPresetChange={handleInstrumentChange}
             onPlaybackRateChange={handlePlaybackRateChange}
             onVolumeChange={setVolume}
             onTransposeChange={handleTransposeChange}

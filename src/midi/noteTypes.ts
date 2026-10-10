@@ -10,6 +10,7 @@ export interface MidiNote {
   trackName: string
   role: TrackRole
   end: number
+  generalMidi?: { channel: number; program: number; originalPitch: number }
 }
 
 export interface TrackSummary {

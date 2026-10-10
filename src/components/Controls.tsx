@@ -1,7 +1,6 @@
 import {
   Eye,
   EyeOff,
-  ChevronDown,
   FlipHorizontal2,
   LoaderCircle,
   Maximize2,
@@ -20,6 +19,7 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
+import { InstrumentSelect, type InstrumentChoice } from './InstrumentSelect'
 import type { TrackSummary } from '../midi/noteTypes'
 import { MAX_TRANSPOSE, MIN_TRANSPOSE } from '../midi/transposeMidi'
 import {
@@ -27,13 +27,13 @@ import {
   MAX_VOLUME,
   PLAYBACK_RATES,
   type PlaybackRate,
-  type SoundPreset,
 } from '../playback/transport'
 import type { MidiOutputPort } from '../playback/midiOutput'
 
 interface ControlsProps {
   disabled: boolean
   practiceActive: boolean
+  practicePlayerTrack?: number
   practicePaused: boolean
   demonstrationActive: boolean
   practiceRateLocked: boolean
@@ -47,7 +47,8 @@ interface ControlsProps {
     label: string
     time: number
   }>
-  soundPreset: SoundPreset
+  soundPreset: InstrumentChoice
+  generalMidiAvailable: boolean
   reversePlayback: boolean
   playbackRate: PlaybackRate
   volume: number
@@ -71,7 +72,7 @@ interface ControlsProps {
   onSeekStart: () => void
   onSeekPreview: (time: number) => void
   onSeekCommit: (time: number) => void
-  onSoundPresetChange: (soundPreset: SoundPreset) => void
+  onSoundPresetChange: (soundPreset: InstrumentChoice) => void
   onPlaybackRateChange: (playbackRate: PlaybackRate) => void
   onVolumeChange: (volume: number) => void
   onTransposeChange: (semitones: number) => void
@@ -98,28 +99,32 @@ const formatTranspose = (semitones: number) =>
   semitones > 0 ? `+${semitones} st` : `${semitones} st`
 
 const formatPlaybackRate = (playbackRate: PlaybackRate) => {
-  if (playbackRate === 0.25) {
-    return '1/4 ×'
-  }
-
   if (playbackRate === 0.5) {
     return '1/2 ×'
-  }
-
-  if (playbackRate === 0.6666666666666666) {
-    return '2/3 ×'
   }
 
   if (playbackRate === 0.75) {
     return '3/4 ×'
   }
 
-  if (playbackRate === 1.3333333333333333) {
-    return '4/3 ×'
+  if (playbackRate === 0.9) {
+    return '9/10 ×'
   }
 
-  if (playbackRate === 1.5) {
-    return '3/2 ×'
+  if (playbackRate === 0.8571428571428571) {
+    return '6/7 ×'
+  }
+
+  if (playbackRate === 1.1666666666666667) {
+    return '7/6 ×'
+  }
+
+  if (playbackRate === 1.1111111111111112) {
+    return '10/9 ×'
+  }
+
+  if (playbackRate === 1.3333333333333333) {
+    return '4/3 ×'
   }
 
   return `${playbackRate} ×`
@@ -128,6 +133,7 @@ const formatPlaybackRate = (playbackRate: PlaybackRate) => {
 export function Controls({
   disabled,
   practiceActive,
+  practicePlayerTrack,
   practicePaused,
   demonstrationActive,
   practiceRateLocked,
@@ -139,6 +145,7 @@ export function Controls({
   duration,
   progressMarkers,
   soundPreset,
+  generalMidiAvailable,
   reversePlayback,
   playbackRate,
   volume,
@@ -276,36 +283,9 @@ export function Controls({
         >
           <Undo2 size={15} />
         </button>
-        <div className="sound-select-wrap">
-          <select
-            className="sound-select"
-            value={soundPreset}
-            disabled={controlsLocked}
-            aria-label="Sound preset"
-            onChange={(event) => {
-              const externalPianoUrl =
-                event.currentTarget.value === 'virtualPiano'
-                  ? 'https://virtualpiano.net/'
-                  : event.currentTarget.value === 'dotPiano'
-                    ? 'https://dotpiano.com/'
-                    : null
-
-              if (externalPianoUrl) {
-                window.open(externalPianoUrl, '_blank', 'noopener,noreferrer')
-                event.currentTarget.value = soundPreset
-                return
-              }
-
-              onSoundPresetChange(event.currentTarget.value as SoundPreset)
-            }}
-          >
-            <option value="grandPiano">Grand Piano</option>
-            <option value="musicBox">Music Box</option>
-            <option value="virtualPiano">Virtual Piano</option>
-            <option value="dotPiano">Dot Piano</option>
-          </select>
-          <ChevronDown className="sound-select-arrow" size={15} aria-hidden="true" />
-        </div>
+        <InstrumentSelect value={soundPreset} generalMidiAvailable={generalMidiAvailable}
+          disabled={controlsLocked || (soundPreset === 'generalMidi' && isPreparing)}
+          onChange={onSoundPresetChange} />
         <div className="midi-output-wrap">
           <button
             className={
@@ -646,7 +626,7 @@ export function Controls({
               key={track.track}
               className={isVisible ? 'track-chip is-visible' : 'track-chip'}
               type="button"
-              disabled={disabled || practiceActive}
+              disabled={disabled || track.track === practicePlayerTrack}
               title={`${isVisible ? 'Hide' : 'Show'} ${track.name}`}
               onClick={() => onToggleTrack(track.track)}
             >

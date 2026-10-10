@@ -235,18 +235,18 @@ label:focus-within {
   gap: 20px;
 }
 
-.game-control {
+.game-controls {
   position: relative;
   flex: 0 0 auto;
-}
-
-.game-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
 }
 
 .game-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   min-height: 52px;
   padding: 8px 16px;
   border: 1px solid rgba(65, 60, 53, 0.2);
@@ -271,7 +271,9 @@ label:focus-within {
   top: calc(100% + 8px);
   left: 0;
   display: grid;
-  min-width: 148px;
+  min-width: 164px;
+  max-height: min(320px, calc(100dvh - 100px));
+  overflow-y: auto;
   padding: 5px;
   border: 1px solid rgba(65, 60, 53, 0.18);
   border-radius: 8px;
@@ -289,8 +291,27 @@ label:focus-within {
   text-align: left;
 }
 
-.game-menu button:hover {
+.game-menu__piece > button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.game-menu__voices {
+  display: grid;
+  padding-left: 10px;
+}
+
+.game-menu button:not(:disabled):hover,
+.game-menu button.is-active {
   background: rgba(92, 116, 109, 0.11);
+}
+
+.game-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 p {
@@ -592,8 +613,14 @@ p {
   color: var(--text);
 }
 
-.clef-panel__links {
-  min-height: 0;
+.clef-panel__gw {
+  display: grid;
+  gap: 12px;
+  max-height: calc(100% - 46px);
+  overflow-y: auto;
+  padding: 16px 20px 21px;
+  font-size: 14px;
+  line-height: 1.5;
 }
 
 .practice-sequence-host {
@@ -686,6 +713,10 @@ p {
   height: 100%;
   background: rgba(168, 115, 8, 0.78);
   transition: width 90ms linear;
+}
+
+.practice-sequence__timing[data-note-ended='true'] .practice-sequence__timing-fill {
+  background: #2868b0;
 }
 
 .practice-sequence__timing-fill--leading {
@@ -970,10 +1001,51 @@ p {
   pointer-events: none;
 }
 
+button.sound-select {
+  text-align: left;
+  white-space: nowrap;
+}
+
+.instrument-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 50;
+  min-width: 100%;
+  width: max-content;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid rgba(65, 60, 53, 0.16);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.12);
+}
+
+.instrument-menu button {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.instrument-menu button:hover,
+.instrument-menu button:focus-visible,
+.instrument-menu button[aria-checked="true"] {
+  background: rgba(64, 82, 76, 0.1);
+}
+
 .speed-select {
-  width: 72px;
-  max-width: 72px;
-  padding-right: 18px;
+  width: 88px;
+  max-width: 88px;
+  padding-right: 0;
   padding-left: 7px;
 }
 
@@ -1006,7 +1078,7 @@ p {
 }
 
 .volume-range {
-  width: 112px;
+  width: 96px;
   margin: 0;
   accent-color: #60776f;
 }

@@ -14,6 +14,7 @@ import {
 } from './keyboardMap'
 import { ExternalMidiOutput, type MidiOutputPort } from './midiOutput'
 import { TrackPianoBank } from './trackPianoBank'
+import { GeneralMidiSound } from './generalMidiSound'
 
 type TransportState = 'stopped' | 'paused' | 'playing'
 
@@ -93,15 +94,15 @@ const MUSIC_BOX_SAMPLE_NAMES = [
 ]
 
 export const PLAYBACK_RATES = [
-  0.25,
   0.5,
-  0.6666666666666666,
   0.75,
+  0.8571428571428571,
+  0.9,
   1,
+  1.1111111111111112,
+  1.1666666666666667,
   1.3333333333333333,
-  1.5,
   2,
-  4,
 ] as const
 
 export type PlaybackRate = (typeof PLAYBACK_RATES)[number]
@@ -115,7 +116,7 @@ export const normalizePlaybackRate = (rate: number): PlaybackRate => {
 }
 
 export class MidiTransport {
-  readonly revision = 15
+  readonly revision = 17
 
   private context: AudioContext | null = null
 
@@ -128,6 +129,9 @@ export class MidiTransport {
   private visibleTracks = new Set<number>()
 
   private soundPreset: SoundPreset = 'grandPiano'
+  private generalMidiPlayback = false
+  private generalMidiRequest = 0
+  private generalMidiSound: GeneralMidiSound | null = null
 
   private trackSoundOverrides = new Map<number, TrackSoundOverride>()
 
@@ -154,6 +158,9 @@ export class MidiTransport {
   private pianoGeneration = 0
 
   private trackPianoBank: TrackPianoBank | null = null
+  private practiceMutedTracks = new Set<number>()
+  private practicePianoTrack: number | null = null
+  private practiceMusicBoxOutputs = new Map<number, GainNode>()
 
   private musicBoxBuffers = new Map<string, AudioBuffer>()
 
@@ -191,6 +198,8 @@ export class MidiTransport {
 
   private externalMidiOutput = new ExternalMidiOutput()
 
+  private readonly readMidiPlaybackTime = () => (this.context?.currentTime ?? 0) * 1000
+
   private resumeAfterSeek = false
 
   private readonly onEnded: (time: number) => void
@@ -217,6 +226,18 @@ export class MidiTransport {
 
   setVisibleTracks(visibleTracks: ReadonlySet<number>) {
     this.visibleTracks = new Set(visibleTracks)
+    if (this.generalMidiPlayback) this.generalMidiSound?.stop(this.visibleTracks)
+  }
+
+  isGeneralMidiPlayback() {
+    return this.generalMidiPlayback
+  }
+
+  setGeneralMidiPlayback(enabled: boolean) {
+    if (enabled === this.generalMidiPlayback) return
+    if (this.state === 'playing') this.pause()
+    this.generalMidiRequest += 1
+    this.generalMidiPlayback = enabled
   }
 
   getMidiOutputPorts(): Promise<MidiOutputPort[]> {
@@ -306,6 +327,11 @@ export class MidiTransport {
       return
     }
 
+    if (this.generalMidiPlayback) {
+      void this.prepareGeneralMidi().catch(() => undefined)
+      return
+    }
+
     if (this.hasSoundPreset('grandPiano')) {
       void this.ensurePianoLoaded()
     }
@@ -343,6 +369,8 @@ export class MidiTransport {
     await this.preparePractice()
 
     if (this.hasSoundPreset('grandPiano')) {
+      this.practicePianoTrack = notes[0]?.track ?? null
+      this.applyPracticePianoMute()
       this.openPianoOutput()
     }
 
@@ -352,12 +380,17 @@ export class MidiTransport {
       return
     }
 
+    if (this.externalMidiOutput.hasSelectedPort()) {
+      this.scheduleExternalPracticeNotes(notes, startAt, endAt)
+      return
+    }
+
     const audioStart = context.currentTime +
       (this.hasTrackSoundOverride('musicBox') ? 0 : 0.025)
 
     notes.forEach((note) => {
       if (note.start >= startAt && note.start < endAt) {
-        this.scheduleNote(note, startAt, audioStart)
+        this.scheduleNote(note, startAt, audioStart, true)
       }
     })
   }
@@ -377,7 +410,7 @@ export class MidiTransport {
     await startTone()
 
     if (!this.trackPianoBank) {
-      this.trackPianoBank = new TrackPianoBank(this.getPianoToneFilter())
+      this.trackPianoBank = new TrackPianoBank(this.getPianoToneFilter(), this.practiceMutedTracks)
     }
 
     const range = this.getPianoRange()
@@ -389,19 +422,8 @@ export class MidiTransport {
     startAt: number,
     endAt: number,
   ) {
-    const externalMidiSelected = this.externalMidiOutput.hasSelectedPort()
-
-    notes.forEach((note) => {
-      if (note.start >= startAt && note.start < endAt) {
-        this.externalMidiOutput.scheduleNote(
-          note,
-          startAt,
-          this.playbackRate,
-        )
-      }
-    })
-
-    if (externalMidiSelected) {
+    if (this.externalMidiOutput.hasSelectedPort()) {
+      this.scheduleExternalPracticeNotes(notes, startAt, endAt)
       return
     }
 
@@ -420,7 +442,7 @@ export class MidiTransport {
             startAt,
             context.currentTime + 0.025,
             context,
-            master,
+            this.getPracticeMusicBoxOutput(note.track, context, master),
             this.getNoteSoundGain(note, 'musicBox'),
           )
         }
@@ -437,9 +459,65 @@ export class MidiTransport {
     )
   }
 
+  private scheduleExternalPracticeNotes(
+    notes: readonly MidiNote[],
+    startAt: number,
+    endAt: number,
+  ) {
+    const timestamp = performance.now()
+    for (const note of notes) {
+      if (note.start >= startAt && note.start < endAt) {
+        this.externalMidiOutput.scheduleNote(
+          note,
+          startAt,
+          this.playbackRate,
+          timestamp,
+          this.practiceMutedTracks,
+        )
+      }
+    }
+  }
+
   clearTrackPianoBank() {
     this.trackPianoBank?.clear()
     this.trackPianoBank = null
+  }
+
+  setPracticeMutedTracks(tracks: ReadonlySet<number>) {
+    const changedTracks = new Set([...this.practiceMutedTracks, ...tracks])
+    for (const track of changedTracks) {
+      const muted = tracks.has(track)
+      if (muted === this.practiceMutedTracks.has(track)) continue
+      if (muted) this.practiceMutedTracks.add(track)
+      else this.practiceMutedTracks.delete(track)
+
+      if (track === this.practicePianoTrack) this.applyPracticePianoMute()
+      this.trackPianoBank?.updateTrackMute(track)
+      const output = this.practiceMusicBoxOutputs.get(track)
+      if (output) output.gain.setValueAtTime(muted ? 0 : 1, output.context.currentTime)
+      if (muted) this.externalMidiOutput.mutePracticeTrack(track)
+    }
+  }
+
+  private applyPracticePianoMute() {
+    const piano = this.piano
+    if (piano && this.practicePianoTrack !== null) {
+      piano.output.gain.setValueAtTime(
+        this.practiceMutedTracks.has(this.practicePianoTrack) ? 0 : 1,
+        piano.immediate(),
+      )
+    }
+  }
+
+  private getPracticeMusicBoxOutput(track: number, context: AudioContext, master: GainNode) {
+    let output = this.practiceMusicBoxOutputs.get(track)
+    if (!output) {
+      output = context.createGain()
+      output.gain.value = this.practiceMutedTracks.has(track) ? 0 : 1
+      output.connect(master)
+      this.practiceMusicBoxOutputs.set(track, output)
+    }
+    return output
   }
 
   cancelTrackPianoBank() {
@@ -468,7 +546,7 @@ export class MidiTransport {
     this.startedAt = this.context.currentTime
     this.clearScheduler()
     this.stopActiveVoices()
-    if (this.hasSoundPreset('grandPiano')) {
+    if (!this.generalMidiPlayback && this.hasSoundPreset('grandPiano')) {
       this.openPianoOutput()
     }
     this.tickScheduler()
@@ -483,6 +561,7 @@ export class MidiTransport {
       0,
       MAX_VOLUME,
     )
+    this.generalMidiSound?.setVolume(this.volume * this.pieceGain)
 
     if (this.context && this.master) {
       this.applyMasterGain()
@@ -497,6 +576,7 @@ export class MidiTransport {
       0,
       1,
     )
+    this.generalMidiSound?.setVolume(this.volume * this.pieceGain)
 
     if (this.context && this.master) {
       this.applyMasterGain()
@@ -523,24 +603,47 @@ export class MidiTransport {
     )
   }
 
+  private prepareGeneralMidi() {
+    const context = this.ensureContext()
+    if (!this.generalMidiSound) {
+      this.generalMidiSound = new GeneralMidiSound(context, this.limiter!)
+      this.generalMidiSound.setVolume(this.volume * this.pieceGain)
+    }
+    return this.generalMidiSound.prepare(this.notes)
+  }
+
   async play(startAt = this.position) {
+    const generalMidiRequest = this.generalMidiPlayback && !this.externalMidiOutput.hasSelectedPort()
+      ? ++this.generalMidiRequest
+      : null
     const context = this.ensureContext()
     await context.resume()
     const externalMidiSelected = this.externalMidiOutput.hasSelectedPort()
 
-    if (!externalMidiSelected && this.hasSoundPreset('grandPiano')) {
+    if (generalMidiRequest !== null) {
+      if (generalMidiRequest !== this.generalMidiRequest) return false
+      try {
+        await this.prepareGeneralMidi()
+      } catch (error) {
+        if (generalMidiRequest !== this.generalMidiRequest) return false
+        throw new Error('Could not load SGM Plus samples.', { cause: error })
+      }
+      if (generalMidiRequest !== this.generalMidiRequest) return false
+    }
+
+    if (generalMidiRequest === null && !externalMidiSelected && this.hasSoundPreset('grandPiano')) {
       await startTone()
       await this.ensurePianoLoaded()
     }
 
-    if (!externalMidiSelected && this.hasSoundPreset('musicBox')) {
+    if (generalMidiRequest === null && !externalMidiSelected && this.hasSoundPreset('musicBox')) {
       await this.ensureMusicBoxLoaded(this.notesForSoundPreset('musicBox'))
     }
 
     this.clearScheduler()
     this.releaseKeyboardNotes()
     this.stopActiveVoices()
-    if (!externalMidiSelected && this.hasSoundPreset('grandPiano')) {
+    if (generalMidiRequest === null && !externalMidiSelected && this.hasSoundPreset('grandPiano')) {
       this.openPianoOutput()
     }
     this.state = 'playing'
@@ -555,6 +658,7 @@ export class MidiTransport {
   }
 
   pause() {
+    this.generalMidiRequest += 1
     this.position = this.getCurrentTime()
     this.state = 'paused'
     this.clearScheduler()
@@ -562,15 +666,23 @@ export class MidiTransport {
   }
 
   stop() {
+    this.generalMidiRequest += 1
     this.position = 0
     this.basePosition = 0
     this.state = 'stopped'
     this.nextNoteIndex = 0
     this.clearScheduler()
     this.stopActiveVoices()
+    if (this.practiceMusicBoxOutputs.size || this.practiceMutedTracks.size || this.practicePianoTrack !== null) {
+      this.practiceMusicBoxOutputs.forEach((output) => output.disconnect())
+      this.practiceMusicBoxOutputs.clear()
+      this.setPracticeMutedTracks(new Set())
+      this.practicePianoTrack = null
+    }
   }
 
   beginSeek(options: { preserveMainPiano?: boolean } = {}) {
+    this.generalMidiRequest += 1
     this.resumeAfterSeek = this.state === 'playing'
     this.position = this.getCurrentTime()
     this.basePosition = this.position
@@ -802,10 +914,13 @@ export class MidiTransport {
 
     const horizon =
       currentTime +
-      (this.hasSoundPreset('grandPiano')
+      (!this.generalMidiPlayback && this.hasSoundPreset('grandPiano')
         ? GRAND_PIANO_LOOKAHEAD_SECONDS
         : LOOKAHEAD_SECONDS) *
         this.playbackRate
+
+    const externalMidiSelected = this.externalMidiOutput.hasSelectedPort()
+    if (externalMidiSelected) this.externalMidiOutput.usePlaybackClock(this.readMidiPlaybackTime)
 
     while (
       this.nextNoteIndex < this.notes.length &&
@@ -814,7 +929,25 @@ export class MidiTransport {
       const note = this.notes[this.nextNoteIndex]
 
       if (note.end >= currentTime && this.visibleTracks.has(note.track)) {
-        this.scheduleNote(note, currentTime, context.currentTime)
+        if (!externalMidiSelected) {
+          if (this.generalMidiPlayback) {
+            const start = Math.max(note.start, currentTime)
+            this.generalMidiSound?.schedule(
+              note,
+              context.currentTime + (start - currentTime) / this.playbackRate,
+              (note.end - start) / this.playbackRate,
+            )
+          } else {
+            this.scheduleNote(note, currentTime, context.currentTime)
+          }
+        } else if (note.end > currentTime) {
+          this.externalMidiOutput.scheduleNote(
+            note,
+            this.basePosition,
+            this.playbackRate,
+            this.startedAt * 1000,
+          )
+        }
       }
 
       this.nextNoteIndex += 1
@@ -825,17 +958,8 @@ export class MidiTransport {
     note: MidiNote,
     playbackTime: number,
     audioTime: number,
+    practice = false,
   ) {
-    this.externalMidiOutput.scheduleNote(
-      note,
-      playbackTime,
-      this.playbackRate,
-    )
-
-    if (this.externalMidiOutput.hasSelectedPort()) {
-      return
-    }
-
     const soundPreset = this.getSoundPreset(note)
 
     const context = this.context
@@ -851,7 +975,7 @@ export class MidiTransport {
         playbackTime,
         audioTime,
         context,
-        master,
+        practice ? this.getPracticeMusicBoxOutput(note.track, context, master) : master,
         this.getNoteSoundGain(note, soundPreset),
         this.trackSoundOverrides.get(note.track)?.naturalMusicBoxDuration ??
           false,
@@ -1143,6 +1267,7 @@ export class MidiTransport {
   }
 
   private silenceScheduledPlayback(preserveMainPiano: boolean) {
+    this.generalMidiSound?.stop()
     const contextTime = this.context?.currentTime ?? 0
 
     if (this.pianoOutputGate) {
@@ -1529,6 +1654,7 @@ export class MidiTransport {
   }
 
   private stopActiveVoices() {
+    this.generalMidiSound?.stop()
     const contextTime = this.context?.currentTime ?? 0
 
     this.releaseKeyboardNotes()
