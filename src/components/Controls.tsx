@@ -58,7 +58,7 @@ interface ControlsProps {
   midiOutputState: 'idle' | 'loading' | 'ready' | 'unavailable'
   motifTraceEnabled: boolean
   motifOccurrenceCount: number
-  symmetryAvailable: boolean
+  midiAnalysisAvailable: boolean
   axisSymmetryEnabled: boolean
   centerSymmetryEnabled: boolean
   showChromaticLines: boolean
@@ -155,7 +155,7 @@ export function Controls({
   midiOutputState,
   motifTraceEnabled,
   motifOccurrenceCount,
-  symmetryAvailable,
+  midiAnalysisAvailable,
   axisSymmetryEnabled,
   centerSymmetryEnabled,
   showChromaticLines,
@@ -187,6 +187,9 @@ export function Controls({
   const controlsLocked = disabled || practiceActive || demonstrationActive
   const practiceIsPlaying = practiceActive && practiceRateLocked
   const transportIsPlaying = isPlaying || practiceIsPlaying
+  const motifLabel = motifTraceEnabled
+    ? `Hide motif traces (${motifOccurrenceCount} ${motifOccurrenceCount === 1 ? 'entry' : 'entries'})`
+    : 'Show motif traces'
   const [seekPreviewTime, setSeekPreviewTime] = useState<number | null>(null)
   const [midiOutputMenuOpen, setMidiOutputMenuOpen] = useState(false)
   const isSeekingRef = useRef(false)
@@ -284,7 +287,7 @@ export function Controls({
           <Undo2 size={15} />
         </button>
         <InstrumentSelect value={soundPreset} generalMidiAvailable={generalMidiAvailable}
-          disabled={controlsLocked || (soundPreset === 'generalMidi' && isPreparing)}
+          disabled={controlsLocked || isPreparing}
           onChange={onSoundPresetChange} />
         <div className="midi-output-wrap">
           <button
@@ -424,7 +427,7 @@ export function Controls({
             <RotateCcw size={13} />
           </button>
         </div>
-        {motifOccurrenceCount > 0 ? (
+        {midiAnalysisAvailable ? (
           <button
             className={
               motifTraceEnabled
@@ -432,20 +435,12 @@ export function Controls({
                 : 'icon-button motif-toggle'
             }
             type="button"
-            title={
-              motifTraceEnabled
-                ? `Hide motif traces (${motifOccurrenceCount} entries)`
-                : `Show motif traces (${motifOccurrenceCount} entries)`
-            }
-            aria-label={
-              motifTraceEnabled
-                ? `Hide motif traces (${motifOccurrenceCount} entries)`
-                : `Show motif traces (${motifOccurrenceCount} entries)`
-            }
+            title={motifLabel}
+            aria-label={motifLabel}
             onClick={onToggleMotifTrace}
           >
             <ScanSearch size={16} />
-            <span className="motif-count">{motifOccurrenceCount}</span>
+            {motifTraceEnabled && <span className="motif-count">{motifOccurrenceCount}</span>}
           </button>
         ) : null}
         <div className="progress-group">
@@ -544,7 +539,7 @@ export function Controls({
         >
           <Music2 size={16} />
         </button>
-        {symmetryAvailable ? (
+        {midiAnalysisAvailable ? (
           <div className="symmetry-toggle-group" aria-label="Symmetry traces">
             <button
               className={

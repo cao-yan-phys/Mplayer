@@ -298,12 +298,12 @@ const createDrafts = (
     const pitch = Math.round(
       clamp(mean(pitches, startSample, endSample) + pitchOffset, 24, 108),
     )
-    const velocity = clamp(0.12 + mean(velocities, startSample, endSample) * 0.86, 0.05, 1)
-
-    if (velocity < 0.08) {
+    const amplitude = mean(velocities, startSample, endSample)
+    if (amplitude === 0) {
       continue
     }
 
+    const velocity = 0.12 + amplitude * 0.86
     const previous = drafts.at(-1)
 
     if (

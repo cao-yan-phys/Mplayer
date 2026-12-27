@@ -32,7 +32,7 @@ export function InstrumentSelect({ value, disabled, generalMidiAvailable, onChan
 
   useEffect(() => {
     if (!open) return
-    menu.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus()
+    menu.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]:not(:disabled)')?.focus()
     const closeOutside = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false)
     }
@@ -54,7 +54,7 @@ export function InstrumentSelect({ value, disabled, generalMidiAvailable, onChan
           trigger.current?.focus()
         } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
           event.preventDefault()
-          const items = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])
+          const items = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
           const current = items.indexOf(document.activeElement as HTMLButtonElement)
           const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
             : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
@@ -73,11 +73,11 @@ export function InstrumentSelect({ value, disabled, generalMidiAvailable, onChan
       {open && !disabled && (
         <div ref={menu} className="instrument-menu" role="menu" aria-label="Instruments"
           style={{ maxHeight: Math.min(320, availableHeight) }}>
-          {instruments.filter((item) => generalMidiAvailable ||
-            !('preset' in item && item.preset === 'generalMidi')).map((item) => (
+          {instruments.map((item) => (
             <button type="button" key={item.label}
               role={'preset' in item ? 'menuitemradio' : 'menuitem'}
               aria-checked={'preset' in item ? item.preset === value : undefined}
+              disabled={'preset' in item && item.preset === 'generalMidi' && !generalMidiAvailable}
               onClick={() => {
                 if ('url' in item) window.open(item.url, '_blank', 'noopener,noreferrer')
                 else onChange(item.preset)

@@ -39,25 +39,54 @@ export class TrackPianoBank {
     this.mutedTracks = mutedTracks
   }
 
-  async prepare(
+  prepare(
     notes: readonly MidiNote[],
     range: PianoRange,
     volumes: PianoVolumes,
   ) {
-    const tracks = [...new Set(notes.map((note) => note.track))].sort(
-      (left, right) => left - right,
-    )
+    const ranges = new Map<number, PianoRange>()
+    for (const { track } of notes) ranges.set(track, range)
+    return this.prepareRanges(ranges, volumes)
+  }
+
+  async preparePlayback(notes: readonly MidiNote[], volumes: PianoVolumes) {
+    const ranges = new Map<number, PianoRange>()
+    for (const { track, pitch } of notes) {
+      const key = Math.max(21, Math.min(108, pitch))
+      const range = ranges.get(track) ?? { minNote: 108, maxNote: 21 }
+      range.minNote = Math.min(range.minNote, Math.max(21, key - 3))
+      range.maxNote = Math.max(range.maxNote, Math.min(108, key + 3))
+      ranges.set(track, range)
+    }
+    await this.prepareRanges(ranges, volumes)
+    for (const track of ranges.keys()) {
+      if (!this.pianos.get(track)?.loaded) throw new Error('Could not load Grand Piano samples.')
+    }
+  }
+
+  getPiano(track: number) {
+    return this.pianos.get(track)
+  }
+
+  get instruments() {
+    return this.pianos.values()
+  }
+
+  private async prepareRanges(ranges: Map<number, PianoRange>, volumes: PianoVolumes) {
+    const tracks = [...ranges].sort(([left], [right]) => left - right)
 
     if (tracks.length === 0) {
       this.clear()
       return
     }
 
-    const key = `${range.minNote}-${range.maxNote}:${tracks.join(',')}`
+    const key = tracks.map(([track, range]) =>
+      `${track}:${range.minNote}-${range.maxNote}`,
+    ).join(',')
 
     if (
       this.key === key &&
-      tracks.every((track) => this.pianos.get(track)?.loaded)
+      tracks.every(([track]) => this.pianos.get(track)?.loaded)
     ) {
       return
     }
@@ -74,7 +103,7 @@ export class TrackPianoBank {
     output.connect(this.destination)
     this.output = output
 
-    const pianos = tracks.map((track) => [
+    const pianos = tracks.map(([track, range]) => [
       track,
       new Piano({
         velocities: 5,

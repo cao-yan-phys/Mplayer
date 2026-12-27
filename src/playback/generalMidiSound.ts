@@ -21,6 +21,7 @@ interface Sample {
   url: string
   instrument: Instrument
   ratio: number
+  gain: number
 }
 
 interface Voice {
@@ -46,6 +47,7 @@ const getSample = (note: MidiNote, instrument: Instrument): Sample | undefined =
     url: `${SAMPLE_ROOT}/${instrument.directory}/p${sampledPitch}${layer === undefined ? '' : `_v${layer}`}.mp3`,
     instrument,
     ratio: 2 ** ((pitch - sampledPitch) / 12),
+    gain: (velocity / (layer ?? 127)) ** 2,
   }
 }
 
@@ -91,24 +93,24 @@ export class GeneralMidiSound {
     const buffer = sample && this.buffers.get(sample.url)
     if (!sample || !buffer || duration <= 0) return
 
-    const { ratio, instrument } = sample
+    const { ratio, instrument, gain } = sample
     const sustain = instrument.durationSeconds / ratio
     if (instrument.percussive || duration >= sustain || buffer.duration <= instrument.durationSeconds) {
-      this.startSource(note.track, buffer, ratio, start)
+      this.startSource(note.track, buffer, sample, start)
       return
     }
 
     const releaseAt = start + duration
     const fade = Math.min(RELEASE_CROSSFADE_SECONDS, instrument.releaseSeconds / ratio,
       (buffer.duration - instrument.durationSeconds) / ratio)
-    const held = this.startSource(note.track, buffer, ratio, start)
-    held.gain.gain.setValueAtTime(1, releaseAt)
+    const held = this.startSource(note.track, buffer, sample, start)
+    held.gain.gain.setValueAtTime(gain, releaseAt)
     held.gain.gain.linearRampToValueAtTime(0, releaseAt + fade)
     held.source.stop(releaseAt + fade)
 
-    const release = this.startSource(note.track, buffer, ratio, releaseAt, instrument.durationSeconds)
+    const release = this.startSource(note.track, buffer, sample, releaseAt, instrument.durationSeconds)
     release.gain.gain.setValueAtTime(0, releaseAt)
-    release.gain.gain.linearRampToValueAtTime(1, releaseAt + fade)
+    release.gain.gain.linearRampToValueAtTime(gain, releaseAt + fade)
   }
 
   stop(visibleTracks?: ReadonlySet<number>) {
@@ -122,12 +124,13 @@ export class GeneralMidiSound {
     }
   }
 
-  private startSource(track: number, buffer: AudioBuffer, ratio: number, start: number, offset = 0) {
+  private startSource(track: number, buffer: AudioBuffer, sample: Sample, start: number, offset = 0) {
     const source = this.context.createBufferSource()
     const gain = this.context.createGain()
     const voice = { source, gain, track }
     source.buffer = buffer
-    source.playbackRate.setValueAtTime(ratio, start)
+    source.playbackRate.setValueAtTime(sample.ratio, start)
+    gain.gain.value = sample.gain
     source.connect(gain).connect(this.output)
     this.voices.add(voice)
     source.onended = () => {

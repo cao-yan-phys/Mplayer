@@ -48,6 +48,7 @@ import {
   type PracticeEvent,
   type PracticeVoice,
 } from './playback/duetPractice'
+import { createCustomDuetPractice, parseCustomDuetMidi, type CustomDuetMidi } from './playback/customDuet'
 
 const defaultMidiFileName = 'BWV862_prelude.mid'
 const defaultMidiUrl = `${import.meta.env.BASE_URL}${defaultMidiFileName}`
@@ -81,6 +82,10 @@ type DuetMode = PracticeVoice | 'demonstration'
 
 type PracticePieceId = 'aria' | 'prelude' | 'contrapunctus' | 'canon'
 
+type PracticeSelection =
+  | { pieceId: PracticePieceId; voice: PracticeVoice; parsedOverride?: ParsedMidi }
+  | { pieceId: 'custom'; playerTrack: number; parsedOverride: ParsedMidi }
+
 interface PracticePiece {
   id: PracticePieceId
   label: string
@@ -94,7 +99,7 @@ interface PracticePiece {
   demonstrationVoice?: PracticeVoice
 }
 
-const practicePieces: Record<PracticePieceId, PracticePiece> = {
+const practicePresets: Record<PracticePieceId, PracticePiece> = {
   aria: {
     id: 'aria',
     label: 'Duet 1',
@@ -143,10 +148,21 @@ const practicePieces: Record<PracticePieceId, PracticePiece> = {
   },
 }
 
+const practicePieces = {
+  ...practicePresets,
+  custom: {
+    automaticallySwitchOctaves: true,
+    usesIndependentAccompaniment: true,
+    playAccompanimentLeadIn: true,
+  },
+}
+
+type PracticeSessionPiece = keyof typeof practicePieces
+
 interface PracticeSession {
   runId: number
-  piece: PracticePieceId
-  voice: PracticeVoice
+  piece: PracticeSessionPiece
+  voice: PracticeVoice | null
   playerTrack: number
   transposeSemitones: number
   events: PracticeEvent[]
@@ -186,10 +202,6 @@ interface PracticeSequencePosition {
 
 const isMidiFile = (file: File) => /\.(mid|midi)$/i.test(file.name)
 const isCsvFile = (file: File) => /\.csv$/i.test(file.name)
-const practicePieceForFileName = (fileName: string) =>
-  Object.values(practicePieces).find(
-    (piece) => piece.fileName.toLowerCase() === fileName.toLowerCase(),
-  )
 
 const trackSoundOverridesForMidi = (_midi: ParsedMidi) =>
   new Map<number, TrackSoundOverride>()
@@ -316,6 +328,7 @@ function PracticeSequence({
 function App() {
   const [sourceMidi, setSourceMidi] = useState<ParsedMidi | null>(null)
   const [sourceKind, setSourceKind] = useState<SourceKind | null>(null)
+  const [sourcePreset, setSourcePreset] = useState<PracticePieceId | null>(null)
   const [currentTime, setCurrentTime] = useState(0)
   const [isPlaying, setIsPlaying] = useState(false)
   const [isPreparing, setIsPreparing] = useState(false)
@@ -351,10 +364,15 @@ function App() {
     DEFAULT_KEYBOARD_OCTAVE_LEVEL,
   )
   const [activeGameMenu, setActiveGameMenu] =
-    useState<PracticePieceId | null>(null)
+    useState<PracticeSessionPiece | null>(null)
   const [duetMenuOpen, setDuetMenuOpen] = useState(false)
   const duetMenuRef = useRef<HTMLDivElement>(null)
   const duetButtonRef = useRef<HTMLButtonElement>(null)
+  const customDuetInputRef = useRef<HTMLInputElement>(null)
+  const [customDuetMidi, setCustomDuetMidi] = useState<CustomDuetMidi | null>(null)
+  const [customDuetTrack, setCustomDuetTrack] = useState<number | null>(null)
+  const [customDuetLoading, setCustomDuetLoading] = useState(false)
+  const [customDuetError, setCustomDuetError] = useState<string | null>(null)
   const [demonstrationPiece, setDemonstrationPiece] =
     useState<PracticePieceId | null>(null)
   const [completedContrapunctusDemo, setCompletedContrapunctusDemo] =
@@ -430,10 +448,10 @@ function App() {
   }, [reversePlayback, sourceMidi, transposeSemitones])
   const motifGroups = useMemo(
     () =>
-      sourceKind === 'midi' && midi
+      motifTraceEnabled && sourceKind === 'midi' && midi
         ? findMotifGroups(midi.notes)
         : [],
-    [sourceKind, midi, findMotifGroups],
+    [motifTraceEnabled, sourceKind, midi],
   )
   const motifOccurrenceCount = useMemo(
     () =>
@@ -445,10 +463,10 @@ function App() {
   )
   const symmetryGroups = useMemo(
     () =>
-      sourceKind === 'midi' && midi
-        ? findSymmetryGroups(midi.notes)
+      sourceKind === 'midi' && midi && (axisSymmetryEnabled || centerSymmetryEnabled)
+        ? findSymmetryGroups(midi.notes, { axis: axisSymmetryEnabled, center: centerSymmetryEnabled })
         : { axis: [], center: [] },
-    [sourceKind, midi],
+    [sourceKind, midi, axisSymmetryEnabled, centerSymmetryEnabled],
   )
   const duetThreeSubjectTraces = useMemo(
     () =>
@@ -462,7 +480,7 @@ function App() {
   const practiceSequence = useMemo<PracticeSequenceData | null>(() => {
     if (
       !practiceSession ||
-      practiceSession.status === 'preparing' ||
+      (practiceSession.status === 'preparing' && !isDuetTwoLeadIn) ||
       practiceSession.status === 'complete'
     ) {
       return null
@@ -494,7 +512,7 @@ function App() {
             ),
             1,
           )
-        : 1
+        : isDuetTwoLeadIn ? 0 : 1
 
     return {
       lineStart,
@@ -531,7 +549,7 @@ function App() {
           }
         }),
     }
-  }, [currentTime, keyboardOctaveLevel, playbackRate, practiceSession])
+  }, [currentTime, isDuetTwoLeadIn, keyboardOctaveLevel, playbackRate, practiceSession])
 
   const activeSequence = practiceSequence
   const hasActiveSequence = activeSequence !== null
@@ -581,7 +599,7 @@ function App() {
         | (MidiTransport & { setTrackSoundOverrides?: unknown })
         | null
     )?.setTrackSoundOverrides === 'function' &&
-    transportRef.current?.revision === 17
+    transportRef.current?.revision === 18
 
   if (!transportHasTrackSoundOverrides) {
     const transport = new MidiTransport((endedAt) => {
@@ -602,7 +620,7 @@ function App() {
 
     if (midi) {
       transport.setPieceGain(
-        practicePieceForFileName(midi.fileName)?.id === 'contrapunctus'
+        sourcePreset === 'contrapunctus'
           ? CONTRAPUNCTUS_PLAYBACK_GAIN
           : 1,
       )
@@ -663,7 +681,7 @@ function App() {
   const loadParsedMidi = useCallback((
     parsed: ParsedMidi,
     kind: SourceKind,
-    options: { preloadKeyboard?: boolean } = {},
+    options: { preset?: PracticePieceId; practice?: boolean } = {},
   ) => {
     playRequestIdRef.current += 1
     clearPracticeSession()
@@ -671,7 +689,7 @@ function App() {
     const nextVisibleTracks = new Set(parsed.tracks.map((track) => track.track))
 
     transportRef.current?.setPieceGain(
-      practicePieceForFileName(parsed.fileName)?.id === 'contrapunctus'
+      options.preset === 'contrapunctus'
         ? CONTRAPUNCTUS_PLAYBACK_GAIN
         : 1,
     )
@@ -679,8 +697,8 @@ function App() {
       trackSoundOverridesForMidi(parsed),
     )
     transportRef.current?.load(parsed.notes, parsed.duration, nextVisibleTracks)
-    transportRef.current?.preloadCurrentSound()
-    if (options.preloadKeyboard !== false) {
+    if (!options.practice && !options.preset) {
+      transportRef.current?.preloadCurrentSound()
       void transportRef.current?.prepareKeyboardOctave(
         DEFAULT_KEYBOARD_OCTAVE_LEVEL,
       )
@@ -688,6 +706,7 @@ function App() {
     setError(null)
     setSourceMidi(parsed)
     setSourceKind(kind)
+    setSourcePreset(options.preset ?? null)
     setTransposeSemitones(0)
     setReversePlayback(false)
     setMotifTraceEnabled(false)
@@ -1688,7 +1707,27 @@ function App() {
     }
   }, [loadParsedMidi])
 
-  const handleGameButton = useCallback((pieceId: PracticePieceId) => {
+  const handleCustomDuetFile = async (file: File) => {
+    if (customDuetLoading) return
+
+    setCustomDuetError(null)
+    if (!isMidiFile(file)) {
+      setCustomDuetError('Choose a MIDI file.')
+      return
+    }
+
+    setCustomDuetLoading(true)
+    try {
+      setCustomDuetMidi(await parseCustomDuetMidi(file))
+      setCustomDuetTrack(null)
+    } catch {
+      setCustomDuetError('Could not read playable notes from this MIDI file.')
+    } finally {
+      setCustomDuetLoading(false)
+    }
+  }
+
+  const handleGameButton = useCallback((pieceId: PracticeSessionPiece) => {
     if (practiceRef.current) {
       clearPracticeSession()
       setCurrentTime(0)
@@ -1702,11 +1741,8 @@ function App() {
   }, [clearPracticeSession])
 
   const handleStartGame = useCallback(
-    async (
-      pieceId: PracticePieceId,
-      voice: PracticeVoice,
-      parsedOverride?: ParsedMidi,
-    ) => {
+    async (selection: PracticeSelection) => {
+      const { pieceId, parsedOverride } = selection
       const piece = practicePieces[pieceId]
       const parsed = parsedOverride ?? sourceMidi
       const transport = transportRef.current
@@ -1715,72 +1751,94 @@ function App() {
         !parsed ||
         !transport ||
         (!parsedOverride && sourceKind !== 'midi') ||
-        practicePieceForFileName(parsed.fileName)?.id !== piece.id ||
+        (!parsedOverride && sourcePreset !== pieceId) ||
         (!parsedOverride && isPreparing)
       ) {
         return
       }
 
-      const tracks = practiceTracksForPiece(piece, parsed)
+      let playerTrack: number
+      let voice: PracticeVoice | null = null
+      let initialOctaveLevel = DEFAULT_KEYBOARD_OCTAVE_LEVEL
+      let companionTracks: number[] = []
 
-      if (!tracks) {
-        setError(
-          `${piece.label} requires a ${piece.trackLayout === 'all' ? 'four' : 'two'}-voice MIDI file.`,
-        )
-        return
-      }
+      if (selection.pieceId === 'custom') {
+        playerTrack = selection.playerTrack
+      } else {
+        const preset = practicePresets[selection.pieceId]
+        voice = selection.voice
+        const tracks = practiceTracksForPiece(preset, parsed)
 
-      const playerTrack = trackForPracticeVoice(piece, parsed, voice, tracks)
+        if (!tracks) {
+          setError(
+            `${preset.label} requires a ${preset.trackLayout === 'all' ? 'four' : 'two'}-voice MIDI file.`,
+          )
+          return
+        }
 
-      if (playerTrack === undefined) {
-        setError(`Could not find ${practiceVoiceLabel(voice)}.`)
-        return
-      }
+        const track = trackForPracticeVoice(preset, parsed, voice, tracks)
+        if (track === undefined) {
+          setError(`Could not find ${practiceVoiceLabel(voice)}.`)
+          return
+        }
 
-      const companionTrack = voice === 'upper' ? tracks.lower : tracks.upper
-      const companionTracks =
-        piece.trackLayout === 'all'
-          ? parsed.tracks
-              .map((track) => track.track)
-              .filter((track) => track !== playerTrack)
+        playerTrack = track
+        initialOctaveLevel = defaultOctaveLevelForVoice(preset, voice)
+        const companionTrack = voice === 'upper' ? tracks.lower : tracks.upper
+        companionTracks = preset.trackLayout === 'all'
+          ? parsed.tracks.map(({ track }) => track).filter((track) => track !== playerTrack)
           : [companionTrack]
-      const playerNotes = parsed.notes.filter((note) => note.track === playerTrack)
-      const originalEvents = createPracticeEvents(playerNotes)
-      const initialOctaveLevel = defaultOctaveLevelForVoice(piece, voice)
+      }
+
       const fixedOctaveLevel = piece.automaticallySwitchOctaves
         ? null
         : initialOctaveLevel
-      const octaveLevels = piece.automaticallySwitchOctaves
-        ? choosePracticeOctaveLevels(originalEvents, initialOctaveLevel)
-        : []
-
-      if (originalEvents.length === 0) {
-        setError('No playable notes were found for this voice.')
-        return
-      }
-
-      if (
-        transposeSemitones !== 0 && playerNotes.some(({ pitch }) =>
-          pitch + transposeSemitones < KEYBOARD_MIN_MIDI ||
-          pitch + transposeSemitones > KEYBOARD_MAX_MIDI,
-        )
-      ) {
-        setError('This transposition puts notes outside the keyboard range.')
-        return
-      }
-
       const practiceMidi = transposeMidi(parsed, transposeSemitones)
-      const events =
-        practiceMidi === parsed
-          ? originalEvents
-          : createPracticeEvents(practiceMidi.notes.filter((note) => note.track === playerTrack))
+      let practice: Pick<PracticeSession, 'events' | 'octaveLevels' | 'companionNotes'>
+
+      if (pieceId === 'custom') {
+        practice = createCustomDuetPractice(
+          practiceMidi.notes, playerTrack, initialOctaveLevel, transposeSemitones,
+        )
+      } else {
+        const playerNotes = parsed.notes.filter((note) => note.track === playerTrack)
+        const originalEvents = createPracticeEvents(playerNotes)
+        if (originalEvents.length === 0) {
+          setError('No playable notes were found for this voice.')
+          return
+        }
+
+        if (
+          transposeSemitones !== 0 && playerNotes.some(({ pitch }) =>
+            pitch + transposeSemitones < KEYBOARD_MIN_MIDI ||
+            pitch + transposeSemitones > KEYBOARD_MAX_MIDI,
+          )
+        ) {
+          setError('This transposition puts notes outside the keyboard range.')
+          return
+        }
+
+        practice = {
+          events: practiceMidi === parsed
+            ? originalEvents
+            : createPracticeEvents(practiceMidi.notes.filter((note) => note.track === playerTrack)),
+          octaveLevels: piece.automaticallySwitchOctaves
+            ? choosePracticeOctaveLevels(originalEvents, initialOctaveLevel)
+            : [],
+          companionNotes: practiceMidi.notes.filter((note) => companionTracks.includes(note.track)),
+        }
+      }
 
       leaveGeneralMidi()
       if (parsedOverride) {
-        loadParsedMidi(parsed, 'midi')
+        loadParsedMidi(parsed, 'midi', {
+          preset: pieceId === 'custom' ? undefined : pieceId,
+          practice: true,
+        })
       }
       setDemonstrationPiece(null)
 
+      const { events, octaveLevels } = practice
       const firstEvent = events[0]
       const needsAccompanimentLeadIn =
         piece.playAccompanimentLeadIn &&
@@ -1791,16 +1849,12 @@ function App() {
       const nextOctaveLevel = octaveLevels[0] ?? initialOctaveLevel
       const session: PracticeSession = {
         runId,
-        piece: piece.id,
+        piece: pieceId,
         voice,
         playerTrack,
         transposeSemitones,
-        events,
         fixedOctaveLevel,
-        octaveLevels,
-        companionNotes: practiceMidi.notes.filter((note) =>
-          companionTracks.includes(note.track),
-        ),
+        ...practice,
         duration: parsed.duration,
         gateIndex: 0,
         status: 'preparing',
@@ -1817,7 +1871,7 @@ function App() {
       }
       transport.stop()
       transport.setPieceGain(
-        piece.id === 'contrapunctus' ? CONTRAPUNCTUS_PLAYBACK_GAIN : 1,
+        pieceId === 'contrapunctus' ? CONTRAPUNCTUS_PLAYBACK_GAIN : 1,
       )
       transport.setTrackSoundOverrides(trackSoundOverridesForMidi(parsed))
       transport.load(practiceMidi.notes, practiceMidi.duration, nextVisibleTracks)
@@ -1857,6 +1911,14 @@ function App() {
         ])
 
         if (practiceRef.current?.runId !== runId) {
+          return
+        }
+
+        if (pieceId === 'custom' && !firstEvent) {
+          const pausedSession: PracticeSession = { ...session, status: 'paused' }
+          currentTimeRef.current = 0
+          practiceRef.current = pausedSession
+          resumePracticeFromPause()
           return
         }
 
@@ -1965,12 +2027,13 @@ function App() {
         }
       }
     },
-    [advancePractice, isPreparing, leaveGeneralMidi, loadParsedMidi, matchEarlyPracticeInput, playbackRate, preparePracticeInput, sourceKind, sourceMidi, transposeSemitones],
+    [advancePractice, isPreparing, leaveGeneralMidi, loadParsedMidi, matchEarlyPracticeInput, playbackRate, preparePracticeInput, resumePracticeFromPause, sourceKind, sourceMidi, sourcePreset, transposeSemitones],
   )
 
   const handlePlay = useCallback(async (
     forcedStartAt?: number,
     midiOverride?: ParsedMidi,
+    demonstration = demonstrationPieceRef.current !== null,
   ) => {
     if (practiceRef.current) {
       resumePracticeFromPause()
@@ -1991,21 +2054,14 @@ function App() {
     const startAt =
       forcedStartAt ??
       (isOverview || currentTime >= playableMidi.duration ? 0 : currentTime)
-    const generalMidi = transport.isGeneralMidiPlayback()
-
     const requestId = ++playRequestIdRef.current
-    const nextVisibleTracks = new Set(
-      playableMidi.tracks.map((track) => track.track),
-    )
-
     if (midiOverride) {
-      transport.stop()
+      const nextVisibleTracks = new Set(playableMidi.tracks.map((track) => track.track))
       transport.load(
         playableMidi.notes,
         playableMidi.duration,
         nextVisibleTracks,
       )
-      transport.setVisibleTracks(nextVisibleTracks)
       setVisibleTracks(nextVisibleTracks)
     }
 
@@ -2015,17 +2071,13 @@ function App() {
     setCurrentTime(startAt)
 
     try {
-      if (generalMidi) setError(null)
-      const started = await transport.play(startAt)
+      setError(null)
+      const started = await transport.play(startAt, !demonstration && sourceKind === 'midi')
 
-      if (requestId !== playRequestIdRef.current) {
-        if (!generalMidi) transport.stop()
-        return
-      }
-
-      if (started !== false) setIsPlaying(true)
+      if (requestId === playRequestIdRef.current) setIsPlaying(started)
     } catch (caughtError) {
       if (requestId === playRequestIdRef.current) {
+        setIsPlaying(false)
         setError(
           caughtError instanceof Error
             ? caughtError.message
@@ -2037,20 +2089,15 @@ function App() {
         setIsPreparing(false)
       }
     }
-  }, [currentTime, isOverview, isPreparing, midi, resumePracticeFromPause])
+  }, [currentTime, isOverview, isPreparing, midi, resumePracticeFromPause, sourceKind])
 
   const handleInstrumentChange = useCallback((choice: InstrumentChoice) => {
-    if (choice !== 'generalMidi' && !generalMidiSelected) {
-      setSoundPreset(choice)
-      return
-    }
-
     const transport = transportRef.current
     const useGeneralMidi = choice === 'generalMidi'
-    if (!transport || isPreparing || useGeneralMidi === generalMidiSelected ||
+    if (!transport || isPreparing || choice === (generalMidiSelected ? 'generalMidi' : soundPreset) ||
         (useGeneralMidi && !generalMidiAvailable)) return
 
-    const resumeAt = isPlaying ? transport.getCurrentTime() : undefined
+    const resumeAt = isPlaying && !midiOutputId ? transport.getCurrentTime() : undefined
     transport.setGeneralMidiPlayback(useGeneralMidi)
     setGeneralMidiSelected(useGeneralMidi)
     setError(null)
@@ -2064,7 +2111,7 @@ function App() {
     } else {
       transport.preloadCurrentSound()
     }
-  }, [generalMidiAvailable, generalMidiSelected, handlePlay, isPlaying, isPreparing])
+  }, [generalMidiAvailable, generalMidiSelected, handlePlay, isPlaying, isPreparing, midiOutputId, soundPreset])
 
   const handleStartDemonstration = useCallback((
     pieceId: PracticePieceId,
@@ -2118,7 +2165,7 @@ function App() {
     }
     keyboardOctaveLevelRef.current = nextOctaveLevel
     setKeyboardOctaveLevel(nextOctaveLevel)
-    void handlePlay(0, parsed)
+    void handlePlay(0, parsed, true)
   }, [handlePlay, leaveGeneralMidi, sourceMidi])
 
   const handleDuetChoice = useCallback(
@@ -2129,16 +2176,11 @@ function App() {
 
       const piece = practicePieces[pieceId]
       setActiveGameMenu(null)
-      const currentPiece =
-        sourceKind === 'midi' &&
-        sourceMidi &&
-        practicePieceForFileName(sourceMidi.fileName)?.id === piece.id
-
-      if (currentPiece) {
+      if (sourcePreset === piece.id) {
         if (mode === 'demonstration') {
           handleStartDemonstration(piece.id)
         } else {
-          void handleStartGame(piece.id, mode)
+          void handleStartGame({ pieceId: piece.id, voice: mode })
         }
         return
       }
@@ -2168,11 +2210,11 @@ function App() {
 
         if (mode === 'demonstration') {
           leaveGeneralMidi()
-          loadParsedMidi(parsed, 'midi', { preloadKeyboard: false })
+          loadParsedMidi(parsed, 'midi', { preset: piece.id })
           startedMode = true
           handleStartDemonstration(piece.id, parsed)
         } else {
-          await handleStartGame(piece.id, mode, parsed)
+          await handleStartGame({ pieceId: piece.id, voice: mode, parsedOverride: parsed })
         }
       } catch (caughtError) {
         if (requestId === loadRequestIdRef.current) {
@@ -2194,8 +2236,7 @@ function App() {
       isPreparing,
       leaveGeneralMidi,
       loadParsedMidi,
-      sourceKind,
-      sourceMidi,
+      sourcePreset,
     ],
   )
 
@@ -2275,7 +2316,7 @@ function App() {
         return
       }
 
-      if (isPlaying) {
+      if (isPlaying || isPracticeAnimating) {
         handlePause()
         return
       }
@@ -2288,9 +2329,11 @@ function App() {
     return () => {
       window.removeEventListener('keydown', handlePlaybackShortcut)
     }
-  }, [handlePause, handlePlay, isPlaying, isPreparing, midi])
+  }, [handlePause, handlePlay, isPlaying, isPracticeAnimating, isPreparing, midi])
 
   const handleStop = useCallback(() => {
+    seekWasPlayingRef.current = false
+    if (isPreparing) loadRequestIdRef.current += 1
     if (practiceRef.current) {
       clearPracticeSession()
       setCurrentTime(0)
@@ -2314,10 +2357,11 @@ function App() {
     setIsOverview(false)
     setDemonstrationPiece(null)
     setCompletedContrapunctusDemo(false)
-  }, [clearPracticeSession, demonstrationPiece])
+  }, [clearPracticeSession, demonstrationPiece, isPreparing])
 
   const handleSeekStart = useCallback(() => {
     const session = practiceRef.current
+    playRequestIdRef.current += 1
     seekWasPlayingRef.current = isPlaying
 
     if (session) {
@@ -2449,21 +2493,10 @@ function App() {
 
     setCurrentTime(time)
     setIsOverview(false)
-    const resumePlayback = seekWasPlayingRef.current && !session
+    const resumePlayback = !session && seekWasPlayingRef.current
     seekWasPlayingRef.current = false
-
-    const transport = transportRef.current
-    if (resumePlayback && transport?.isGeneralMidiPlayback()) {
-      void transport.finishSeek(time, false)
-      void handlePlay(time)
-      return
-    }
-
-    void transport?.finishSeek(time, resumePlayback).then(() => {
-      if (resumePlayback) {
-        setIsPlaying(true)
-      }
-    })
+    transportRef.current?.seek(time)
+    if (resumePlayback) void handlePlay(time)
   }, [applyKeyboardOctave, clearPracticeSession, handlePlay, resumePracticeFromPause])
 
   const handlePlaybackRateChange = useCallback((rate: PlaybackRate) => {
@@ -2540,12 +2573,8 @@ function App() {
 
       if (isPlaying) {
         setIsOverview(false)
-        if (transport?.isGeneralMidiPlayback()) {
-          setIsPlaying(false)
-          void handlePlay(nextTime)
-        } else {
-          void transport?.play(nextTime)
-        }
+        setIsPlaying(false)
+        void handlePlay(nextTime)
       } else {
         setIsOverview(wasOverview)
       }
@@ -2623,6 +2652,10 @@ function App() {
     setActiveGameMenu(null)
   }, [])
 
+  const customDuetActive = practiceSession?.piece === 'custom'
+  const customDuetExpanded = activeGameMenu === 'custom'
+  const customDuetVoice = customDuetMidi?.voices.find(({ track }) => track === customDuetTrack)
+
   useEffect(() => {
     if (!duetMenuOpen) return
 
@@ -2689,7 +2722,7 @@ function App() {
           </button>
           {duetMenuOpen ? (
             <div className="game-menu" role="group" aria-label="Duets">
-              {Object.values(practicePieces).map((piece) => {
+              {Object.values(practicePresets).map((piece) => {
                 const expanded = activeGameMenu === piece.id
                 const active = practiceSession?.piece === piece.id || demonstrationPiece === piece.id
                 const choose = (mode: DuetMode) => {
@@ -2732,8 +2765,72 @@ function App() {
                   </div>
                 )
               })}
+              <div className="game-menu__piece game-menu__custom">
+                <button
+                  type="button"
+                  className={customDuetActive ? 'is-active' : undefined}
+                  aria-expanded={customDuetMidi && !practiceSession ? customDuetExpanded : undefined}
+                  disabled={practiceSession ? !customDuetActive : customDuetLoading}
+                  onClick={() => {
+                    if (customDuetActive) {
+                      handleGameButton('custom')
+                      closeDuetMenu()
+                      duetButtonRef.current?.focus()
+                    } else if (customDuetMidi) {
+                      handleGameButton('custom')
+                    } else {
+                      setActiveGameMenu('custom')
+                      customDuetInputRef.current?.click()
+                    }
+                  }}
+                >
+                  <span>
+                    {customDuetActive
+                      ? `End ${customDuetVoice?.label ?? 'Custom Duet'}`
+                      : customDuetVoice?.label ?? (customDuetMidi ? 'Select Voice' : 'Import MIDI...')}
+                  </span>
+                  {customDuetMidi && !practiceSession ? <ChevronDown size={13} aria-hidden="true" /> : null}
+                </button>
+                {customDuetExpanded && !practiceSession ? (
+                  <div className="game-menu__voices" role="group" aria-label="Custom MIDI voices">
+                    {customDuetMidi?.voices.map(({ track, label }) => (
+                      <button
+                        key={track}
+                        type="button"
+                        disabled={customDuetLoading || isPreparing}
+                        onClick={() => {
+                          if (practiceRef.current) return
+                          setCustomDuetTrack(track)
+                          closeDuetMenu()
+                          duetButtonRef.current?.focus()
+                          void handleStartGame({ pieceId: 'custom', playerTrack: track, parsedOverride: customDuetMidi.midi })
+                        }}
+                      >
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                    {customDuetMidi ? (
+                      <button type="button" disabled={customDuetLoading} onClick={() => customDuetInputRef.current?.click()}>
+                        Replace MIDI...
+                      </button>
+                    ) : null}
+                    {customDuetError ? <p className="error-line" role="alert">{customDuetError}</p> : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
           ) : null}
+          <input
+            ref={customDuetInputRef}
+            type="file"
+            accept=".mid,.midi"
+            hidden
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              if (file) void handleCustomDuetFile(file)
+            }}
+          />
         </div>
         <div className="topbar__sources">
         <MidiDropzone
@@ -2803,8 +2900,7 @@ function App() {
             }
             keyName={keyName}
             cutoffTime={
-              practicePieceForFileName(midi?.fileName ?? '')?.id ===
-              'contrapunctus'
+              sourcePreset === 'contrapunctus'
                 ? BACH_CUTOFF_SECONDS
                 : null
             }
@@ -2842,7 +2938,7 @@ function App() {
             midiOutputState={midiOutputState}
             motifTraceEnabled={motifTraceEnabled}
             motifOccurrenceCount={motifOccurrenceCount}
-            symmetryAvailable={sourceKind === 'midi'}
+            midiAnalysisAvailable={sourceKind === 'midi'}
             axisSymmetryEnabled={axisSymmetryEnabled}
             centerSymmetryEnabled={centerSymmetryEnabled}
             showChromaticLines={showChromaticLines}

@@ -314,6 +314,19 @@ label:focus-within {
   cursor: default;
 }
 
+.game-menu__custom {
+  max-width: min(300px, calc(100vw - 60px));
+}
+
+.game-menu__custom span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.game-menu__custom svg {
+  flex-shrink: 0;
+}
+
 p {
   margin: 0;
 }
@@ -1040,6 +1053,12 @@ button.sound-select {
 .instrument-menu button:focus-visible,
 .instrument-menu button[aria-checked="true"] {
   background: rgba(64, 82, 76, 0.1);
+}
+
+.instrument-menu button:disabled {
+  opacity: 0.45;
+  background: transparent;
+  cursor: not-allowed;
 }
 
 .speed-select {

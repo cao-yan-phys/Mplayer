@@ -83,7 +83,7 @@ export class ExternalMidiOutput {
     playbackTime: number,
     playbackRate: number,
     timestamp: number,
-    practiceMutedTracks?: ReadonlySet<number>,
+    mutedTracks: ReadonlySet<number>,
   ) {
     if (!this.output || note.end <= playbackTime) {
       return
@@ -99,7 +99,7 @@ export class ExternalMidiOutput {
       velocity: Math.max(1, clampMidiByte(note.velocity * 127)),
       onset: start,
       track: note.track,
-      mutedTracks: practiceMutedTracks,
+      mutedTracks,
     }
 
     const previousFirstTime = this.events[0]?.time
@@ -110,7 +110,7 @@ export class ExternalMidiOutput {
     }
   }
 
-  mutePracticeTrack(track: number) {
+  muteTrack(track: number) {
     for (const notes of this.activeNotes.values()) {
       for (const note of notes) {
         if (note.mutedTracks && note.track === track) this.release(note)

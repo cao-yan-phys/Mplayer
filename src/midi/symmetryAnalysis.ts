@@ -396,7 +396,10 @@ const retainDistinctAxisOccurrences = (occurrences: SymmetryOccurrence[]) => {
   return maximal
 }
 
-export const findSymmetryGroups = (notes: MidiNote[]): SymmetryGroups => {
+export const findSymmetryGroups = (
+  notes: MidiNote[],
+  enabled = { axis: true, center: true },
+): SymmetryGroups => {
   const notesByTrack = new Map<number, MidiNote[]>()
 
   notes.forEach((note) => {
@@ -419,16 +422,16 @@ export const findSymmetryGroups = (notes: MidiNote[]): SymmetryGroups => {
   )
 
   return {
-    axis: orderOccurrences(
+    axis: enabled.axis ? orderOccurrences(
       retainDistinctAxisOccurrences([
         ...[...notesByTrack.entries()].flatMap(([track, trackNotes]) =>
           findSequentialAxisOccurrences(track, trackNotes),
         ),
         ...lines.flatMap((line) => findOccurrencesForLine(line, 'axis')),
       ]),
-    ),
-    center: orderOccurrences(
+    ) : [],
+    center: enabled.center ? orderOccurrences(
       lines.flatMap((line) => findOccurrencesForLine(line, 'center')),
-    ),
+    ) : [],
   }
 }
