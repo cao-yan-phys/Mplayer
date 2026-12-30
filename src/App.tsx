@@ -10,7 +10,7 @@ import { ChevronDown } from 'lucide-react'
 import { CanvasView } from './components/CanvasView'
 import { Controls } from './components/Controls'
 import type { InstrumentChoice } from './components/InstrumentSelect'
-import { MidiDropzone } from './components/MidiDropzone'
+import { MidiDropzone, type FilePickerHandle } from './components/MidiDropzone'
 import { findMotifGroups } from './midi/motifAnalysis'
 import { analyzeLocalKey } from './midi/keyAnalysis'
 import { findContrapunctusSubjectTraces } from './midi/contrapunctusSubjects'
@@ -327,6 +327,7 @@ function PracticeSequence({
 
 function App() {
   const [sourceMidi, setSourceMidi] = useState<ParsedMidi | null>(null)
+  const [refreshSource, setRefreshSource] = useState<FilePickerHandle | 'default' | 'reselect' | null>(null)
   const [sourceKind, setSourceKind] = useState<SourceKind | null>(null)
   const [sourcePreset, setSourcePreset] = useState<PracticePieceId | null>(null)
   const [currentTime, setCurrentTime] = useState(0)
@@ -681,7 +682,7 @@ function App() {
   const loadParsedMidi = useCallback((
     parsed: ParsedMidi,
     kind: SourceKind,
-    options: { preset?: PracticePieceId; practice?: boolean } = {},
+    options: { preset?: PracticePieceId; practice?: boolean; handle?: FilePickerHandle | 'reselect' } = {},
   ) => {
     playRequestIdRef.current += 1
     clearPracticeSession()
@@ -705,6 +706,8 @@ function App() {
     }
     setError(null)
     setSourceMidi(parsed)
+    setRefreshSource(kind !== 'midi' || options.practice || options.preset
+      ? null : options.handle ?? 'default')
     setSourceKind(kind)
     setSourcePreset(options.preset ?? null)
     setTransposeSemitones(0)
@@ -1655,7 +1658,7 @@ function App() {
     }
   }, [])
 
-  const handleMidiFile = useCallback(async (file: File) => {
+  const handleMidiFile = useCallback(async (file: File, handle?: FilePickerHandle) => {
     const requestId = ++loadRequestIdRef.current
 
     setError(null)
@@ -1667,7 +1670,7 @@ function App() {
         return
       }
 
-      loadParsedMidi(parsed, 'midi')
+      loadParsedMidi(parsed, 'midi', { handle: handle ?? 'reselect' })
     } catch (caughtError) {
       if (requestId !== loadRequestIdRef.current) {
         return
@@ -2090,6 +2093,55 @@ function App() {
       }
     }
   }, [currentTime, isOverview, isPreparing, midi, resumePracticeFromPause, sourceKind])
+
+  const applyRefresh = useRef<(parsed: ParsedMidi) => void>(() => {})
+  useLayoutEffect(() => {
+    applyRefresh.current = (parsed) => {
+      const transport = transportRef.current
+      if (!transport || !sourceMidi || isPreparing || practiceActive || isDemonstration) return
+      const transposed = transposeMidi(parsed, transposeSemitones)
+      const next = reversePlayback ? reverseMidi(transposed) : transposed
+      const time = Math.min(transport.getCurrentTime(), next.duration)
+      const hidden = new Set(sourceMidi.tracks.map(t => t.track).filter(id => !visibleTracks.has(id)))
+      const tracks = new Set(next.tracks.map(t => t.track).filter(id => !hidden.has(id)))
+      transport.load(next.notes, next.duration, tracks)
+      transport.seek(time)
+      setSourceMidi(parsed)
+      setVisibleTracks(tracks)
+      setCurrentTime(time)
+      setError(null)
+      if (keyName) setKeyName(analyzeLocalKey(next.notes, time, next.duration)?.label ?? null)
+      if (isPlaying) setIsPlaying(false)
+      if (isPlaying && time < next.duration) void handlePlay(time)
+      else transport.preloadCurrentSound()
+    }
+  })
+
+  const refreshMidi = async (selected?: File) => {
+    if (!refreshSource || !sourceMidi) return
+    const request = ++loadRequestIdRef.current
+    const playRequest = playRequestIdRef.current
+    try {
+      let buffer: ArrayBuffer
+      if (refreshSource === 'default') {
+        const response = await fetch(defaultMidiUrl, { cache: 'no-store' })
+        if (!response.ok) throw new Error('Could not refresh the default MIDI file.')
+        buffer = await response.arrayBuffer()
+      } else {
+        const file = refreshSource === 'reselect' ? selected : await refreshSource.getFile()
+        if (!file || file.name !== sourceMidi.fileName) throw new Error('Select the current MIDI file.')
+        buffer = await file.arrayBuffer()
+      }
+      const parsed = await parseMidi(sourceMidi.fileName, buffer)
+      if (request === loadRequestIdRef.current && playRequest === playRequestIdRef.current) {
+        applyRefresh.current(parsed)
+      }
+    } catch (error) {
+      if (request === loadRequestIdRef.current && playRequest === playRequestIdRef.current) {
+        setError(error instanceof Error ? error.message : 'Could not refresh the MIDI file.')
+      }
+    }
+  }
 
   const handleInstrumentChange = useCallback((choice: InstrumentChoice) => {
     const transport = transportRef.current
@@ -2844,6 +2896,8 @@ function App() {
           kind="midi"
           noteCount={sourceKind === 'midi' ? sourceMidi?.notes.length ?? 0 : 0}
           onFile={handleMidiFile}
+          onRefresh={refreshSource && !isPreparing && !practiceActive && !isDemonstration ? refreshMidi : undefined}
+          reselectOnRefresh={refreshSource === 'reselect'}
           onLoadDefault={() => {
             void loadDefaultMidi()
           }}

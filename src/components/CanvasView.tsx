@@ -52,7 +52,15 @@ interface RailSize {
   height: number
 }
 
-type ClefPanelPage = 'notes' | 'waveform'
+type ClefPanelPage = 'notes' | 'waveform' | 'humanization'
+
+const humanizationLinks = [
+  ['MidiHum', 'https://github.com/erwald/midihum'],
+  ['PianoFlow', 'https://huggingface.co/SyMuPe/PianoFlow-base'],
+  ['VirtuosoNet', 'https://github.com/jdasam/virtuosoNet'],
+  ['YH MIDI Humanizer', 'https://www.youssefhelayel.com/software/yh-midi-humanizer'],
+  ['Pianist Transformer', 'https://github.com/yhj137/PianistTransformer'],
+] as const
 
 const emptySize: CanvasSize = {
   width: 0,
@@ -573,11 +581,12 @@ export function CanvasView({
           className="clef-panel"
           role="dialog"
           aria-modal="true"
-          aria-label={clefPanelPage === 'notes' ? 'Notes' : 'Waveform player'}
+          aria-labelledby={`clef-tab-${clefPanelPage}`}
         >
           <div className="clef-panel__header">
             <div className="clef-panel__tabs" role="tablist" aria-label="Panel">
               <button
+                id="clef-tab-notes"
                 className={clefPanelPage === 'notes' ? 'is-active' : undefined}
                 type="button"
                 role="tab"
@@ -587,6 +596,7 @@ export function CanvasView({
                 Notes
               </button>
               <button
+                id="clef-tab-waveform"
                 className={clefPanelPage === 'waveform' ? 'is-active' : undefined}
                 type="button"
                 role="tab"
@@ -594,6 +604,16 @@ export function CanvasView({
                 onClick={() => setClefPanelPage('waveform')}
               >
                 Waveform player
+              </button>
+              <button
+                id="clef-tab-humanization"
+                className={clefPanelPage === 'humanization' ? 'is-active' : undefined}
+                type="button"
+                role="tab"
+                aria-selected={clefPanelPage === 'humanization'}
+                onClick={() => setClefPanelPage('humanization')}
+              >
+                Humanization
               </button>
             </div>
             <button
@@ -629,6 +649,13 @@ export function CanvasView({
                 </dd>
               </div>
             </dl>
+          ) : clefPanelPage === 'humanization' ? (
+            <div className="clef-panel__humanization">
+              <p>The following free tools and models can help make MIDI performances sound more natural and expressive.</p>
+              {humanizationLinks.map(([name, url]) => (
+                <a key={url} href={url} target="_blank" rel="noopener noreferrer">{name}</a>
+              ))}
+            </div>
           ) : (
             <div className="clef-panel__gw">
               <p>

@@ -580,8 +580,9 @@ p {
 
 .clef-panel__tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-self: stretch;
-  gap: 16px;
+  gap: 4px 16px;
 }
 
 .clef-panel__tabs button {
@@ -623,6 +624,26 @@ p {
 
 .clef-panel__notes dd {
   margin: 0;
+  color: var(--text);
+}
+
+.clef-panel__humanization {
+  display: grid;
+  justify-items: start;
+  align-content: start;
+  gap: 9px;
+  padding: 16px 20px 21px;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-y: auto;
+}
+
+.clef-panel__humanization a {
+  color: #79530a;
+  text-underline-offset: 3px;
+}
+
+.clef-panel__humanization a:hover {
   color: var(--text);
 }
 

@@ -20,4 +20,5 @@ const getGitHubPagesBase = () => {
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || getGitHubPagesBase(),
   plugins: [react()],
+  optimizeDeps: { entries: ['index.html'] },
 })
